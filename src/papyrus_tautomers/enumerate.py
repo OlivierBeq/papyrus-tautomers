@@ -55,11 +55,11 @@ class TautomerResult:
 
 
 def _best(mols):
-    """The top scoring molecule and its position, ties broken by the smallest canonical SMILES."""
+    """The top scoring molecule and its position, ties broken by the smallest canonical SMILES without stereo."""
     from .score import score
     best = None
     for i, mol in enumerate(mols):
-        key = (-score(mol), Chem.MolToSmiles(mol))
+        key = (-score(mol), Chem.MolToSmiles(mol, isomericSmiles=False))
         if best is None or key < best[0]:
             best = key, mol, i
     return best[1], best[2]
