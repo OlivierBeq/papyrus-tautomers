@@ -118,13 +118,16 @@ def _zone_groups(mol, zone_atoms, varied):
 
 def _best(mols):
     """The top scoring molecule and its position, ties broken by the smallest canonical SMILES without stereo."""
+    from .canon import canonical_smiles
     from .score import score
-    best = None
+    best, tops = None, []
     for i, mol in enumerate(mols):
-        key = (-score(mol), Chem.MolToSmiles(mol, isomericSmiles=False))
-        if best is None or key < best[0]:
-            best = key, mol, i
-    return best[1], best[2]
+        value = score(mol)
+        if best is None or value > best:
+            best, tops = value, [(mol, i)]
+        elif value == best:
+            tops.append((mol, i))
+    return tops[0] if len(tops) == 1 else min(tops, key=lambda t: canonical_smiles(t[0]))
 
 
 @dataclass
