@@ -15,6 +15,6 @@ Other options: `carbon_donor`, `sp2_acceptors`, `amides` (`"All"`, `"Diamides"`,
 Pass molecules parsed with `sanitize=False` so that onium rings keep the Kekulé form of the input.
 
 `papyrus_tautomers.score.score(mol)` scores a tautomer, and `result.canonical()` gives the top scoring tautomer (`fragment=True` for the fragment-based one).
-Ties are broken by RDKit canonical SMILES.
+Ties are broken by the smallest canonical SMILES from `papyrus_tautomers.canon`, a Daylight-style canonical SMILES.
 
 The original slides are kept in `docs/reference/sayle_delany_1999/`.
