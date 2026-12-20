@@ -28,12 +28,50 @@ def canon_pair(smiles):
 
 
 def ref_groups(ref):
-    """Map of molecule id to its reference tautomer SMILES; an empty list for no tautomers."""
+    """Map of molecule id to its reference tautomers as (SMILES, score) pairs; an empty list for no tautomers.
+
+    For a canonical tautomer export, the map is to (SMILES, number of tautomers or None) instead.
+    """
     groups = {}
+    if "CanonicalTautomer" in ref:
+        for mol_id, smiles, count in zip(ref["molecule_id"], ref["Smiles"], ref["NumberOfTautomers"]):
+            groups[mol_id] = smiles, None if pd.isna(count) else int(count)
+        return groups
+    scored = "TautomerScore" in ref
     for mol_id, rows in ref.groupby("molecule_id", sort=False):
         rows = rows.sort_values("TautomerIndex")
-        groups[mol_id] = [] if rows["NumberOfTautomers"].isna().all() else rows["Smiles"].tolist()
+        scores = rows["TautomerScore"] if scored else [None] * len(rows)
+        groups[mol_id] = [] if rows["NumberOfTautomers"].isna().all() else list(zip(rows["Smiles"], scores))
     return groups
+
+
+def compare_canonical(mol_id, smiles, expected, enumerator=None, fragment=False):
+    """Compare our canonical tautomer and count with the reference; expected is None when it failed."""
+    enumerator = enumerator or TautomerEnumerator()
+    row = {"molecule_id": mol_id, "smiles": smiles, "ref_failed": expected is None}
+    mol = mol_from_smiles(smiles) if smiles else None
+    if mol is None:
+        row.update(error="unparsable", ok=True)
+        return row
+    try:
+        result = enumerator.enumerate(Chem.MolFromSmiles(smiles, sanitize=False))
+        canonical = result.canonical(fragment)
+    except Exception as exc:
+        row.update(error=f"{type(exc).__name__}: {exc}", ok=False)
+        return row
+    row.update(our_failed=result.failed, our_count=None if result.failed else result.count)
+    if result.failed or expected is None:
+        row["ok"] = result.failed == (expected is None)
+        return row
+    ref_smiles, ref_count = expected
+    row["ref_count"] = ref_count or 1
+    row["count_ok"] = row["ref_count"] == result.count
+    ours, theirs = canon_pair(Chem.MolToSmiles(canonical))[1], canon_pair(ref_smiles)[1]
+    row["canonical_ok"] = ours == theirs
+    row["ok"] = row["count_ok"] and row["canonical_ok"]
+    if not row["canonical_ok"]:
+        row["ref_canonical"], row["our_canonical"] = theirs, ours
+    return row
 
 
 def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000):
@@ -41,6 +79,7 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
 
     Above max_structures tautomers only the counts are compared, to bound memory.
     """
+    from .score import score
     enumerator = enumerator or TautomerEnumerator()
     row = {"molecule_id": mol_id, "smiles": smiles, "ref_failed": expected is None,
            "ref_count": None if expected is None else max(len(expected), 1)}
@@ -63,8 +102,14 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
     if max(our_count, len(expected)) > max_structures:
         row["count_ok"] = row["ok"] = our_count == len(expected)
         return row
-    ours = [canon_pair(Chem.MolToSmiles(t)) for t in result] if our_count else []
-    theirs = [canon_pair(s) for s in expected]
+    scored = bool(expected) and expected[0][1] is not None
+    ours, our_scores = [], {}
+    for t in (result if our_count else ()):
+        pair = canon_pair(Chem.MolToSmiles(t))
+        ours.append(pair)
+        if scored and pair[1] not in our_scores:
+            our_scores[pair[1]] = score(t)
+    theirs = [canon_pair(s) for s, _ in expected]
     ours_flat = [s for _, s in ours]
     theirs_flat = [s for _, s in theirs]
     row["count_ok"] = len(ours) == len(expected)
@@ -72,6 +117,12 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
     row["order_ok"] = ours_flat == theirs_flat
     row["stereo_ok"] = sorted(s for s, _ in ours) == sorted(s for s, _ in theirs)
     row["ok"] = row["count_ok"] and row["set_ok"]
+    if scored:
+        wrong = [(s, y, our_scores[s]) for (_, s), (_, y) in zip(theirs, expected)
+                 if s in our_scores and abs(our_scores[s] - y) > 0.01]
+        row["score_ok"] = not wrong
+        if wrong:
+            row["score_diff"] = "; ".join(f"{s} ref={y:g} ours={o:g}" for s, y, o in wrong[:3])
     if not row["set_ok"]:
         row["missing"] = ".".join(sorted(set(theirs_flat) - set(ours_flat)))
         row["extra"] = ".".join(sorted(set(ours_flat) - set(theirs_flat)))
@@ -79,19 +130,26 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
 
 
 def _compare_chunk(args):
-    items, options = args
+    items, options, canonical = args
     enumerator = TautomerEnumerator(**options)
+    if canonical is not None:
+        return [compare_canonical(*item, enumerator, fragment=canonical) for item in items]
     return [compare_one(*item, enumerator) for item in items]
 
 
-def compare(original, ref, ids=None, jobs=1, chunk=20, **options):
-    """Compare all (or the given) molecules of original against reference output; options go to TautomerEnumerator."""
+def compare(original, ref, ids=None, jobs=1, chunk=20, fragment=False, **options):
+    """Compare all (or the given) molecules of original against reference output; options go to TautomerEnumerator.
+
+    A canonical tautomer export is compared on canonical tautomers, fragment based if asked.
+    """
     groups = ref_groups(ref)
+    canonical = fragment if "CanonicalTautomer" in ref else None
     smiles = dict(zip(original["molecule_id"], original["Smiles"]))
     ids = list(smiles) if ids is None else list(ids)
     # Largest first, so that slow molecules do not come last
-    items = sorted(((i, smiles[i], groups.get(i)) for i in ids), key=lambda x: -len(x[2] or ()))
-    chunks = [(items[k:k + chunk], options) for k in range(0, len(items), chunk)]
+    size = (lambda e: (e or (None, 0))[1] or 0) if canonical is not None else (lambda e: len(e or ()))
+    items = sorted(((i, smiles[i], groups.get(i)) for i in ids), key=lambda x: -size(x[2]))
+    chunks = [(items[k:k + chunk], options, canonical) for k in range(0, len(items), chunk)]
     if jobs == 1:
         rows = [r for c in chunks for r in _compare_chunk(c)]
     else:

@@ -30,6 +30,8 @@ class TautomerResult:
     estimate: int = 1
     charge: bool = False  # charges move between tautomers
     generate: object = field(default=None, repr=False)
+    solutions: list = field(default_factory=list, repr=False)  # per zone
+    build: object = field(default=None, repr=False)  # tautomer from one solution per zone
 
     def __iter__(self):
         return iter(()) if self.failed else self.generate()
@@ -37,6 +39,30 @@ class TautomerResult:
     @property
     def tautomers(self):
         return list(self)
+
+    def canonical(self, fragment=False):
+        """Top scoring tautomer, ties broken by canonical SMILES; fragment scores each zone on its own."""
+        if self.failed:
+            return None
+        if self.count < 2:
+            return next(iter(self))
+        if not fragment:
+            return _best(self)[0]
+        first = [s[0] for s in self.solutions]
+        combo = [sols[_best(self.build(first[:i] + [s] + first[i + 1:]) for s in sols)[1]]
+                 for i, sols in enumerate(self.solutions)]
+        return self.build(combo)
+
+
+def _best(mols):
+    """The top scoring molecule and its position, ties broken by the smallest canonical SMILES."""
+    from .score import score
+    best = None
+    for i, mol in enumerate(mols):
+        key = (-score(mol), Chem.MolToSmiles(mol))
+        if best is None or key < best[0]:
+            best = key, mol, i
+    return best[1], best[2]
 
 
 @dataclass
@@ -97,6 +123,8 @@ class TautomerEnumerator:
                             for z, sols in zip(zones, solutions))
         order = self._node_order(mol, [n for z in zones for n in z.nodes])
         result.generate = lambda: (self._build(mol, types, zones, c) for c in _ordered(zones, solutions, order))
+        result.solutions = solutions
+        result.build = lambda combo: self._build(mol, types, zones, combo)
         return result
 
     def _prepare(self, mol):
