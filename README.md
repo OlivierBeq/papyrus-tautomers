@@ -14,4 +14,7 @@ Defaults match the settings used for Papyrus: at most 10,000 tautomers (estimate
 Other options: `carbon_donor`, `sp2_acceptors`, `amides` (`"All"`, `"Diamides"`, `"None"`), `charges` and `isotopes`.
 Pass molecules parsed with `sanitize=False` so that onium rings keep the Kekulé form of the input.
 
+`papyrus_tautomers.score.score(mol)` scores a tautomer, and `result.canonical()` gives the top scoring tautomer (`fragment=True` for the fragment-based one).
+Ties are broken by RDKit canonical SMILES.
+
 The original slides are kept in `docs/reference/sayle_delany_1999/`.
