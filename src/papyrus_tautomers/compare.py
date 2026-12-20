@@ -149,7 +149,9 @@ def compare(original, ref, ids=None, jobs=1, chunk=20, fragment=False, **options
     # Largest first, so that slow molecules do not come last
     size = (lambda e: (e or (None, 0))[1] or 0) if canonical is not None else (lambda e: len(e or ()))
     items = sorted(((i, smiles[i], groups.get(i)) for i in ids), key=lambda x: -size(x[2]))
-    chunks = [(items[k:k + chunk], options, canonical) for k in range(0, len(items), chunk)]
+    # Dealt out round-robin, so that large molecules go to different workers
+    n = max(1, -(-len(items) // chunk))
+    chunks = [(items[k::n], options, canonical) for k in range(n)]
     if jobs == 1:
         rows = [r for c in chunks for r in _compare_chunk(c)]
     else:
