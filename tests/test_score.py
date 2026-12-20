@@ -2,6 +2,7 @@ import pytest
 from rdkit import Chem
 
 from papyrus_tautomers import TautomerEnumerator
+from papyrus_tautomers.canon import canonical_smiles
 from papyrus_tautomers.score import score
 
 
@@ -25,6 +26,19 @@ from papyrus_tautomers.score import score
 ])
 def test_reference_scores(smiles, expected):
     assert score(Chem.MolFromSmiles(smiles)) == pytest.approx(expected)
+
+
+# Reference canonical SMILES
+@pytest.mark.parametrize("ref", [
+    "O=C(NC1CCN(Cc2ccccc2)CC1)C3=C4CCC5=CC=CCC5=C4N=N3",
+    "Oc1ccc(C=C2SC(=NC2=O)N=C3C=CC(Cl)C=C3)cc1",
+    "COc1ccc(cc1)c2cc(N=C(O)CCCCN3CCCNCC3)n[nH]2",
+    "Cc1ccc(C=NN=C2Nc3cccc(C)c3S2)cc1",
+    "NC(=N)NCCCCOC(=O)c1occc1",
+    "CCCNC(=S)NCCCCCc1c[nH]cn1",
+])
+def test_reference_canonical_smiles(ref):
+    assert canonical_smiles(Chem.MolFromSmiles(ref)) == ref
 
 
 def test_canonical_top_score():
