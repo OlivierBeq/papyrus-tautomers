@@ -7,7 +7,7 @@ from .enumerate import _aromatic_atoms
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
 WEIGHTS = {"aromatic_atom": 2, "aromatic_5": -0.1, "amide": 2, "thioamide": 1, "keto": 1, "imine": 1,
            "imide_OO": 6, "imide_OS": 8, "imide_SS": 10, "conjugated": 0.5, "enol": -1, "enamine": -1,
-           "exocyclic": -0.5}
+           "exocyclic": -0.5, "fused_single": -0.5}
 IMIDE = Chem.MolFromSmarts("[O,S]=C-[NX3]-C=[O,S]")
 CONJUGATED = Chem.MolFromSmarts("[C;!H2]=C-C=[C,N,O,S]")
 
@@ -22,6 +22,10 @@ def features(mol):
     arom = aromatic_atoms(mol)
     f["aromatic_atom"] = len(arom)
     f["aromatic_5"] = sum(1 for r in mol.GetRingInfo().AtomRings() if len(r) == 5 and set(r) <= arom)
+    # Ring fusion bonds left single between aromatic atoms
+    rings = [set(r) for r in mol.GetRingInfo().AtomRings() if set(r) <= arom]
+    f["fused_single"] = sum(1 for b in mol.GetBonds() if b.IsInRing() and not b.GetIsAromatic()
+                            and any({b.GetBeginAtomIdx(), b.GetEndAtomIdx()} <= r for r in rings))
     mol = Chem.Mol(mol)
     Chem.Kekulize(mol, clearAromaticFlags=True)
     for a in mol.GetAtoms():
@@ -47,19 +51,22 @@ def features(mol):
     for m in mol.GetSubstructMatches(IMIDE):
         if not _is_acid(mol.GetAtomWithIdx(m[1])) and not _is_acid(mol.GetAtomWithIdx(m[3])):
             f["imide_" + "".join(sorted(mol.GetAtomWithIdx(i).GetSymbol() for i in (m[0], m[4])))] += 1
+    enamines = set()
     for b in mol.GetBonds():
         c1, c2 = b.GetBeginAtom(), b.GetEndAtom()
         if (b.GetBondType() != DOUBLE or c1.GetAtomicNum() != 6 or c2.GetAtomicNum() != 6
                 or {c1.GetIdx(), c2.GetIdx()} <= arom):
             continue
         side = [n for c in (c1, c2) for n in c.GetNeighbors() if n.GetIdx() not in (c1.GetIdx(), c2.GetIdx())]
-        f["enol"] += any(n.GetAtomicNum() == 8 and n.GetTotalNumHs() for n in side)
-        f["enamine"] += sum(1 for n in side if n.GetAtomicNum() == 7 and n.GetTotalNumHs() and not _doubles(n)
-                            and not _is_amide_n(n))
-    f["conjugated"] = sum(1 for m in mol.GetSubstructMatches(CONJUGATED, uniquify=False)
-                          if not {m[0], m[1]} <= arom and not {m[2], m[3]} <= arom)
+        f["enol"] += sum(1 for n in side if n.GetAtomicNum() == 8 and n.GetTotalNumHs())
+        enamines.update(n.GetIdx() for n in side if n.GetAtomicNum() == 7 and n.GetTotalNumHs()
+                        and not _doubles(n) and not _is_amide_n(n))
+    f["enamine"] = len(enamines)
+    # Once per atom whose double bond is conjugated with a C=C
+    f["conjugated"] = len({m[2] for m in mol.GetSubstructMatches(CONJUGATED, uniquify=False)
+                           if not {m[0], m[1]} <= arom and not {m[2], m[3]} <= arom})
     f["exocyclic"] = sum(1 for b in mol.GetBonds() if b.GetBondType() == DOUBLE and not b.IsInRing()
-                         and (b.GetBeginAtom().IsInRing() or b.GetEndAtom().IsInRing()))
+                         and b.GetBeginAtom().IsInRing() != b.GetEndAtom().IsInRing())
     return f
 
 
