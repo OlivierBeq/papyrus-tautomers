@@ -6,7 +6,7 @@ from papyrus_tautomers.enumerate import mol_from_smiles
 
 
 def tautomers(smiles, **kwargs):
-    result = TautomerEnumerator(**kwargs).enumerate(Chem.MolFromSmiles(smiles))
+    result = TautomerEnumerator(**kwargs).enumerate(Chem.MolFromSmiles(smiles, sanitize=False))
     return result, [Chem.MolToSmiles(t) for t in result.tautomers]
 
 
@@ -29,6 +29,49 @@ def tautomers(smiles, **kwargs):
 ])
 def test_counts(smiles, count):
     assert tautomers(smiles)[0].count == count
+
+
+SET4 = dict(max_tautomers=1000000, estimate=False, carbon_donor="BondedToTwoOrMoreTautomericAtoms",
+            sp2_acceptors=True, isotopes=True)
+SET3 = dict(SET4, amides="Diamides", charges=True)
+
+
+@pytest.mark.parametrize("smiles,count", [
+    (r"C(C\C(\N)=N\OC(C1=CC=CC=C1)=O)(C2=C(S3)C=CC=C2)=C3", 2),  # thiophene carbons are aromatic
+    ("C(C1=NCCN1)C2C=CC=C(C=CC=C3)C=23", 2),  # naphthalene carbons are aromatic
+    ("C1(CC(=O)NC(C=C2)=CC=C2C(C)(C)C)C3C(OC=1C)=CC=CC=3", 5),  # benzofuran carbons are aromatic
+])
+def test_carbon_donors(smiles, count):
+    assert tautomers(smiles, **SET4)[0].count == count
+
+
+def test_input_kekule_form():
+    # The C=[O+] bond of the input stays, so only the aniline ring changes
+    assert tautomers("C12=C(C=CC(N(CC)CC)=C1)C(C)=CC(NC3C=CC=CC=3)=[O+]2", **SET4)[0].count == 4
+
+
+def test_n_oxide_acceptor():
+    _, forms = tautomers("NC1C=CN(=O)=CC=1", **SET4)
+    assert len(forms) == 4 and "N=C1C=CN(=O)C=C1" in forms
+
+
+def test_isotopes_off_donors_kept():
+    _, forms = tautomers(r"N1(C([2H])([2H])[2H])\C(\SC=C1)=N\C(=S)NC", **SET4)
+    assert len(forms) == 2 and all("[2H]" in f for f in forms)
+
+
+@pytest.mark.parametrize("smiles,count,charge", [
+    ("OC(O)=O", 3, False),  # Diamides only restricts amide NH
+    ("[N+]1(=CC=C(N(C)C)C=C1)CC2=CC=CC=C2", 2, True),  # 4-dimethylaminopyridinium
+    (r"[N+]1(C=CSC=1\N=C\N(C)C)CC(C2=CC=CC=C2)=O", 6, True),  # carbon donors of the input in all charge forms
+    ("N1(C=[N+](C=N1)N)C(C)C(=O)C2=CC=C(Cl)C=C2Cl", 3, True),
+    ("N(C(=O)C[N+]1C=CC(N(C)C)=CC=1)(C2C=CC=CC=2)C3C=CC=CC=3", 1, False),  # unbalanced charges: no tautomers
+    (r"CN(C1C=C[N+](CCC[N+]2C=CC(C=NOCC3C(Cl)=CC=CC=3Cl)=CC=2)=CC=1)C", 1, False),
+    ("C12C(CCC(=NON3)C1=3)=[N+](N(C4=CC=CC=C4)N=2)[O-]", 1, False),  # N-oxide N+ keeps its charge
+])
+def test_charges(smiles, count, charge):
+    result = tautomers(smiles, **SET3)[0]
+    assert (result.count, result.charge) == (count, charge)
 
 
 def test_input_among_tautomers():
@@ -57,6 +100,6 @@ def test_unsanitizable():
     assert TautomerEnumerator().enumerate(mol).count == 2
 
 
-def test_unsupported_options():
-    with pytest.raises(NotImplementedError):
-        TautomerEnumerator(charges=True)
+def test_unknown_option():
+    with pytest.raises(ValueError):
+        TautomerEnumerator(amides="Some")
