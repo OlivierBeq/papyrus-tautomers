@@ -5,6 +5,7 @@ from itertools import product
 from math import comb, prod
 
 import networkx as nx
+import numpy as np
 from rdkit import Chem
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
@@ -32,6 +33,8 @@ class TautomerResult:
     generate: object = field(default=None, repr=False)
     solutions: list = field(default_factory=list, repr=False)  # per zone
     build: object = field(default=None, repr=False)  # tautomer from one solution per zone
+    mol: object = field(default=None, repr=False)
+    zone_atoms: list = field(default_factory=list, repr=False)
 
     def __iter__(self):
         return iter(()) if self.failed else self.generate()
@@ -46,12 +49,71 @@ class TautomerResult:
             return None
         if self.count < 2:
             return next(iter(self))
-        if not fragment:
-            return _best(self)[0]
         first = [s[0] for s in self.solutions]
+        if not fragment:
+            return self._top_combined(first)
         combo = [sols[_best(self.build(first[:i] + [s] + first[i + 1:]) for s in sols)[1]]
                  for i, sols in enumerate(self.solutions)]
         return self.build(combo)
+
+    def _top_combined(self, first, limit=2000):
+        """Best tautomer without scoring every combination: zones over two bonds apart score independently."""
+        from .score import score
+        groups = _zone_groups(self.mol, self.zone_atoms, [len(s) > 1 for s in self.solutions])
+        tops = []
+        for group in groups:
+            best, states = None, []
+            for state in product(*(self.solutions[i] for i in group)):
+                combo = list(first)
+                for i, s in zip(group, state):
+                    combo[i] = s
+                value = score(self.build(combo))
+                if best is None or value > best:
+                    best, states = value, [state]
+                elif value == best:
+                    states.append(state)
+            tops.append(states)
+        combos = []
+        if prod(len(t) for t in tops) <= limit:
+            for choice in product(*tops):
+                combo = list(first)
+                for group, state in zip(groups, choice):
+                    for i, s in zip(group, state):
+                        combo[i] = s
+                combos.append(combo)
+            return _best(self.build(c) for c in combos)[0]
+        # Too many ties to compare: settle one group at a time
+        combo = list(first)
+        for group, states in zip(groups, tops):
+            options = []
+            for state in states:
+                trial = list(combo)
+                for i, s in zip(group, state):
+                    trial[i] = s
+                options.append(trial)
+            combo = options[_best(self.build(c) for c in options)[1]]
+        return self.build(combo)
+
+
+def _zone_groups(mol, zone_atoms, varied):
+    """Varying zones joined when within two bonds of each other."""
+    dist = Chem.GetDistanceMatrix(mol)
+    idx = [i for i, v in enumerate(varied) if v]
+    parent = {i: i for i in idx}
+
+    def find(i):
+        while parent[i] != i:
+            i = parent[i]
+        return i
+
+    for a, i in enumerate(idx):
+        for j in idx[a + 1:]:
+            if dist[np.ix_(list(zone_atoms[i]), list(zone_atoms[j]))].min() <= 2:
+                parent[find(j)] = find(i)
+    groups = {}
+    for i in idx:
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
 
 
 def _best(mols):
@@ -125,6 +187,7 @@ class TautomerEnumerator:
         result.generate = lambda: (self._build(mol, types, zones, c) for c in _ordered(zones, solutions, order))
         result.solutions = solutions
         result.build = lambda combo: self._build(mol, types, zones, combo)
+        result.mol, result.zone_atoms = mol, [z.atoms for z in zones]
         return result
 
     def _prepare(self, mol):
