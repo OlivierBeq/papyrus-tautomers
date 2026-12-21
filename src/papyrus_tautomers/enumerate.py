@@ -372,8 +372,25 @@ class TautomerEnumerator:
                 atom.SetNumExplicitHs(hs)
         out = rw.GetMol()
         sanitize(out)
-        Chem.AssignStereochemistry(out, cleanIt=True, force=True)
+        if out.GetNumConformers() and not out.GetConformer().Is3D():
+            _stereo_from_coords(out)
+        else:
+            Chem.AssignStereochemistry(out, cleanIt=True, force=True)
         return out
+
+
+def _stereo_from_coords(mol):
+    """E/Z of double bonds from 2D coordinates, for SD input; 'either' bonds stay unset."""
+    for bond in mol.GetBonds():
+        bond.SetBondDir(Chem.BondDir.NONE)
+        if bond.GetBondType() == DOUBLE:
+            bond.SetStereo(Chem.BondStereo.STEREONONE)
+    Chem.DetectBondStereochemistry(mol)
+    Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+    for bond in mol.GetBonds():
+        if (bond.GetBondType() == DOUBLE and bond.HasProp("_MolFileBondStereo")
+                and bond.GetIntProp("_MolFileBondStereo") == 3):
+            bond.SetStereo(Chem.BondStereo.STEREONONE)
 
 
 def _oxide(atom):
