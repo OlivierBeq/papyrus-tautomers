@@ -19,6 +19,7 @@ OTHER, DONOR, ACCEPTOR, HYBRID, CHARGE_DONOR, CHARGE_ACCEPTOR = range(6)
 NODE_KIND = {DONOR: 0, ACCEPTOR: 0, CHARGE_ACCEPTOR: 1, CHARGE_DONOR: 1}  # 0: mobile H, 1: mobile charge
 # Protonated nodes have only single bonds: an H donor with its H, or a neutral amine
 UNASSIGNED, PROTONATED, DEPROTONATED = range(3)
+RANK = "_bond_rank"
 
 
 @dataclass
@@ -137,6 +138,7 @@ class _Zone:
     adj: dict  # atom -> [(bond index, neighbour)]
     tokens: tuple  # number of protonated nodes of each kind
     double: set  # bonds double in the input
+    rank: dict  # bond index -> position in the bond list
 
 
 class _State:
@@ -165,7 +167,7 @@ class TautomerEnumerator:
         self.isotopes = isotopes
 
     def enumerate(self, mol):
-        mol = self._prepare(mol)
+        mol = self._prepare(_rank_bonds(mol))
         types = self._atom_types(mol)
         if self.charges:
             if not _charges_balanced(mol, types):
@@ -303,7 +305,9 @@ class TautomerEnumerator:
             bonds = {d["idx"]: (a, b) for a, b, d in sub.edges(data=True)}
             adj = {a: [(d["idx"], b) for b, d in sub[a].items()] for a in atoms}
             double = {b for b in bonds if mol.GetBondWithIdx(b).GetBondType() == DOUBLE}
-            zones.append(_Zone(set(atoms), nodes, kind, bonds, adj, tokens, double))
+            rank = {b: mol.GetBondWithIdx(b).GetIntProp(RANK) if mol.GetBondWithIdx(b).HasProp(RANK) else b
+                    for b in bonds}
+            zones.append(_Zone(set(atoms), nodes, kind, bonds, adj, tokens, double, rank))
         return zones
 
     def _search(self, zone):
@@ -342,12 +346,12 @@ class TautomerEnumerator:
             if choice == PROTONATED:
                 child.tokens[kind] -= 1
             open_bonds = [(b, n) for b, n in zone.adj[node] if child.bond[b] == 0]
-            if choice == PROTONATED or kind or len(open_bonds) < 2:
+            if choice == PROTONATED or len(open_bonds) < 2:
                 if _propagate(zone, child, [node]):
                     self._descend(zone, child, found, seen)
                 continue
-            # Also branches on the acceptor's double bond, in bond order, and drops repeats
-            for b, n in sorted(open_bonds):
+            # Also branches on the acceptor's double bond, in its bond list order, and drops repeats
+            for b, n in sorted(open_bonds, key=lambda bn: zone.rank[bn[0]]):
                 grand = child.copy()
                 grand.bond[b] = 2
                 if _propagate(zone, grand, [node, n]):
@@ -513,6 +517,19 @@ def _freeze(mol, types):
 def _estimate(zone):
     """Upper bound on the zone's tautomers: ways to place its tokens."""
     return prod(comb(sum(k == kind for k in zone.kind.values()), t) for kind, t in enumerate(zone.tokens))
+
+
+def _rank_bonds(mol):
+    """Bond order as in the SD file, or from SMILES with ring closures at their closing digit."""
+    mol = Chem.Mol(mol)
+    tree = mol.GetNumAtoms() - len(Chem.GetMolFrags(mol))
+    for bond in mol.GetBonds():
+        if mol.GetNumConformers():
+            rank = bond.GetIdx()
+        else:
+            rank = 2 * max(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) + (bond.GetIdx() >= tree)
+        bond.SetIntProp(RANK, rank)
+    return mol
 
 
 def _ordered(zones, solutions):
