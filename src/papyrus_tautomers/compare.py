@@ -10,6 +10,13 @@ from .enumerate import TautomerEnumerator, mol_from_smiles
 RDLogger.DisableLog("rdApp.*")
 
 
+def read_input(text, sanitize=True):
+    """Molecule from a SMILES or a mol block."""
+    if "\n" in text:
+        return Chem.MolFromMolBlock(text, sanitize=sanitize, removeHs=False)
+    return mol_from_smiles(text) if sanitize else Chem.MolFromSmiles(text, sanitize=False)
+
+
 def canon(smiles, stereo=True):
     return canon_pair(smiles)[0 if stereo else 1]
 
@@ -49,12 +56,13 @@ def compare_canonical(mol_id, smiles, expected, enumerator=None, fragment=False)
     """Compare our canonical tautomer and count with the reference; expected is None when it failed."""
     enumerator = enumerator or TautomerEnumerator()
     row = {"molecule_id": mol_id, "smiles": smiles, "ref_failed": expected is None}
-    mol = mol_from_smiles(smiles) if smiles else None
+    mol = read_input(smiles) if smiles else None
     if mol is None:
         row.update(error="unparsable", ok=True)
         return row
+    row["smiles"] = Chem.MolToSmiles(mol)
     try:
-        result = enumerator.enumerate(Chem.MolFromSmiles(smiles, sanitize=False))
+        result = enumerator.enumerate(read_input(smiles, sanitize=False))
         canonical = result.canonical(fragment)
     except Exception as exc:
         row.update(error=f"{type(exc).__name__}: {exc}", ok=False)
@@ -83,13 +91,14 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
     enumerator = enumerator or TautomerEnumerator()
     row = {"molecule_id": mol_id, "smiles": smiles, "ref_failed": expected is None,
            "ref_count": None if expected is None else max(len(expected), 1)}
-    mol = mol_from_smiles(smiles) if smiles else None
+    mol = read_input(smiles) if smiles else None
     if mol is None:
         row.update(error="unparsable", ok=row["ref_failed"] or row["ref_count"] == 1)
         return row
+    row["smiles"] = Chem.MolToSmiles(mol)
     try:
         # Unsanitized, so that onium rings keep their Kekulé form
-        result = enumerator.enumerate(Chem.MolFromSmiles(smiles, sanitize=False))
+        result = enumerator.enumerate(read_input(smiles, sanitize=False))
     except Exception as exc:
         row.update(error=f"{type(exc).__name__}: {exc}", ok=False)
         return row
