@@ -45,6 +45,16 @@ def test_carbon_donors(smiles, count):
     assert tautomers(smiles, **SET4)[0].count == count
 
 
+# Reference counts
+@pytest.mark.parametrize("smiles,count", [
+    ("CCc1cc(C(=O)NCC2CCN(Cc3cccc(C#N)c3)C2)on1", 2),  # no donor next to an aromatic C=N
+    ("CCCOc1ccc(N)cc1-c1nc(CC)c(CC)c(=O)[nH]1", 36),  # pyrimidinone carbons are sp2
+    ("CN=NNC", 3),  # N-H is not the middle atom
+])
+def test_carbon_acceptor_1_3(smiles, count):
+    assert tautomers(smiles, **dict(SET4, carbon_donor="BondedToAcceptor(1_3)"))[0].count == count
+
+
 def test_input_kekule_form():
     # The C=[O+] bond of the input stays, so only the aniline ring changes
     assert tautomers("C12=C(C=CC(N(CC)CC)=C1)C(C)=CC(NC3C=CC=CC=3)=[O+]2", **SET4)[0].count == 4
