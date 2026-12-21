@@ -424,35 +424,41 @@ def _charge_type(atom):
     return None
 
 
+def _charge_nodes(mol, types):
+    """Tautomeric N+ and the R-N(R)R next to an sp2 atom."""
+    nodes = {}
+    for atom in mol.GetAtoms():
+        kind = _charge_type(atom)
+        if kind == CHARGE_DONOR and types[atom.GetIdx()] != OTHER or kind == CHARGE_ACCEPTOR and any(
+                types[n.GetIdx()] in (ACCEPTOR, HYBRID) for n in atom.GetNeighbors()):
+            nodes[atom.GetIdx()] = kind
+    return nodes
+
+
 def _charge_types(mol, types):
-    """Turn N+ and R-N(R)R into charge nodes in zones that hold both."""
-    charge = {a.GetIdx(): _charge_type(a) for a in mol.GetAtoms()}
-    live = {i for i, t in types.items() if t != OTHER or charge[i]}
+    """Turn N+ and R-N(R)R into charge nodes when the molecule holds both."""
+    nodes = _charge_nodes(mol, types)
+    if len(set(nodes.values())) == 2:
+        types.update(nodes)
+
+
+def _charges_balanced(mol, types):
+    """Whether each zone has as many charge donors as acceptors, bar zones of acceptors without mobile H."""
+    nodes = _charge_nodes(mol, types)
+    if len(set(nodes.values())) < 2:
+        return True
+    live = {i for i, t in types.items() if t != OTHER} | set(nodes)
     graph = nx.Graph()
     graph.add_nodes_from(live)
     graph.add_edges_from((b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()
                          if b.GetBeginAtomIdx() in live and b.GetEndAtomIdx() in live)
     for atoms in nx.connected_components(graph):
-        kinds = {charge[a] for a in atoms}
-        if CHARGE_DONOR in kinds and CHARGE_ACCEPTOR in kinds:
-            for a in atoms:
-                if charge[a]:
-                    types[a] = charge[a]
-
-
-def _charges_balanced(mol, types):
-    """Whether each zone with N+ has as many charge acceptors, or none while no zone has one."""
-    charge = {a.GetIdx(): _charge_type(a) for a in mol.GetAtoms()}
-    live = {i for i, t in types.items() if t != OTHER or charge[i]}
-    graph = nx.Graph()
-    graph.add_nodes_from(live)
-    graph.add_edges_from((b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()
-                         if b.GetBeginAtomIdx() in live and b.GetEndAtomIdx() in live)
-    counts = [(sum(charge[a] == CHARGE_DONOR for a in atoms), sum(charge[a] == CHARGE_ACCEPTOR for a in atoms))
-              for atoms in nx.connected_components(graph)]
-    if any(d and a and d != a for d, a in counts):
-        return False
-    return not (any(d and not a for d, a in counts) and any(a for _, a in counts))
+        kinds = [nodes.get(a) for a in atoms]
+        donors, acceptors = kinds.count(CHARGE_DONOR), kinds.count(CHARGE_ACCEPTOR)
+        h = [types[a] for a in atoms if types[a] in (DONOR, ACCEPTOR)]
+        if donors != acceptors and (donors or 0 < h.count(DONOR) < len(h)):
+            return False
+    return True
 
 
 def _perceive(mol):
