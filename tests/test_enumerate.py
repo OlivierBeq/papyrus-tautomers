@@ -68,6 +68,23 @@ def test_stereo_from_coordinates():
     assert sorted(Chem.MolToSmiles(t) for t in result.tautomers) == sorted(Chem.CanonSmiles(s) for s in ref)
 
 
+@pytest.mark.parametrize("smiles,ref", [
+    ("C1(SC2=NC(C)=NN2)CS(=O)(=O)C=C1", ["Cc1nnc(SC2C=CS(=O)(=O)C2)[nH]1", "Cc1n[nH]c(SC2C=CS(=O)(=O)C2)n1",
+                                         "Cc1nc(SC2C=CS(=O)(=O)C2)n[nH]1"]),
+    ("O=C1CC2=CC=CC=C2C(=O)N1", ["O=C1N=C(O)Cc2ccccc21", "O=C1Cc2ccccc2C(O)=N1", "O=C1Cc2ccccc2C(=O)N1"]),
+    ("CC(C)CCN=C(S)NC1=CC=CC=C1F", ["CC(C)CCNC(S)=Nc1ccccc1F", "CC(C)CCNC(=S)Nc1ccccc1F", "CC(C)CCN=C(S)Nc1ccccc1F"]),
+    # Two zones: the one holding the lowest numbered atom varies fastest
+    ("C1=CC=C2C(=C1)N(C=C(C(=O)NC1=CC=CC=C1C)C(C)=O)C(=S)N2",
+     ["CC(=O)C(=Cn1c(S)nc2ccccc21)C(O)=Nc1ccccc1C", "CC(=O)C(=Cn1c(=S)[nH]c2ccccc21)C(O)=Nc1ccccc1C",
+      "CC(=O)C(=Cn1c(S)nc2ccccc21)C(=O)Nc1ccccc1C", "CC(=O)C(=Cn1c(=S)[nH]c2ccccc21)C(=O)Nc1ccccc1C"]),
+])
+def test_order(smiles, ref):
+    # TautomerIndex order follows the input atom order (reference output from SD files)
+    result = TautomerEnumerator(max_tautomers=1000000, estimate=False).enumerate(Chem.MolFromSmiles(smiles, sanitize=False))
+    ours = [Chem.MolToSmiles(t, isomericSmiles=False) for t in result.generate()]
+    assert ours == [Chem.MolToSmiles(Chem.MolFromSmiles(s), isomericSmiles=False) for s in ref]
+
+
 def test_input_kekule_form():
     # The C=[O+] bond of the input stays, so only the aniline ring changes
     assert tautomers("C12=C(C=CC(N(CC)CC)=C1)C(C)=CC(NC3C=CC=CC=3)=[O+]2", **SET4)[0].count == 4
