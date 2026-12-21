@@ -1,5 +1,6 @@
 import pytest
 from rdkit import Chem
+from rdkit.Chem import rdDepictor
 
 from papyrus_tautomers import TautomerEnumerator
 from papyrus_tautomers.enumerate import mol_from_smiles
@@ -53,6 +54,18 @@ def test_carbon_donors(smiles, count):
 ])
 def test_carbon_acceptor_1_3(smiles, count):
     assert tautomers(smiles, **dict(SET4, carbon_donor="BondedToAcceptor(1_3)"))[0].count == count
+
+
+def test_stereo_from_coordinates():
+    # SD input: E/Z from the drawing, the unspecified C=N of the input stays so
+    mol = Chem.MolFromSmiles("CC(C)c1ccc(C=NNC(=O)c2ccccc2O)cc1")
+    rdDepictor.SetPreferCoordGen(False)
+    rdDepictor.Compute2DCoords(mol)
+    mol = Chem.MolFromMolBlock(Chem.MolToMolBlock(mol), sanitize=False)
+    result = TautomerEnumerator(max_tautomers=1000000, estimate=False).enumerate(mol)
+    ref = ["CC(C1C=CC(C=NN\\C(=C(/C(=O)C=C2)\\C=C2)\\O)=CC=1)C", "CC(C1C=CC(C=NNC(C2C(O)=CC=CC=2)=O)=CC=1)C",
+          "CC(C1C=CC(C=N\\N=C(\\C2C(O)=CC=CC=2)/O)=CC=1)C"]
+    assert sorted(Chem.MolToSmiles(t) for t in result.tautomers) == sorted(Chem.CanonSmiles(s) for s in ref)
 
 
 def test_input_kekule_form():
