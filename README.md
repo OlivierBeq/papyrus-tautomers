@@ -13,7 +13,7 @@ print(result.count, [Chem.MolToSmiles(t) for t in result.tautomers])
 Defaults match the settings used for Papyrus: at most 10,000 tautomers (estimated), no carbon donors, all amides tautomerized, no charge tautomers.
 Other options: `carbon_donor`, `sp2_acceptors`, `amides` (`"All"`, `"Diamides"`, `"None"`), `charges` and `isotopes`.
 Pass molecules parsed with `sanitize=False` so that onium rings keep the Kekulé form of the input.
-Tautomers come in a fixed index order, which follows the input atom order; molecules read from SD files also get E/Z from their 2D coordinates.
+Tautomers come in a fixed index order, which follows the input atom and bond order, so pass molecules straight from the SMILES or SD parser; molecules read from SD files also get E/Z from their 2D coordinates.
 
 `papyrus_tautomers.score.score(mol)` scores a tautomer, and `result.canonical()` gives the top scoring tautomer (`fragment=True` for the fragment-based one).
 Ties are broken by the smallest canonical SMILES from `papyrus_tautomers.canon`, a Daylight-style canonical SMILES.
