@@ -10,8 +10,6 @@ from rdkit import Chem
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
 CHALCOGENS = {8, 16, 34, 52}
-# Node ordering by element (slides 14 and 27): N < Te < Se < S < O, carbons first
-ELEMENT_RANK = {6: -1, 7: 0, 52: 1, 34: 2, 16: 3, 8: 4}
 # Minimum number of tautomeric neighbours of a carbon donor
 CARBON_DONOR = {"Never": None, "BondedToOneOrMoreTautomericAtom": 1, "BondedToTwoOrMoreTautomericAtoms": 2,
                 "BondedToAcceptor(1_3)": None}
@@ -186,8 +184,7 @@ class TautomerEnumerator:
             return result
         result.charge = any(len({tuple(st for n, st in zip(z.nodes, s[0]) if z.kind[n]) for s in sols}) > 1
                             for z, sols in zip(zones, solutions))
-        order = self._node_order(mol, [n for z in zones for n in z.nodes])
-        result.generate = lambda: (self._build(mol, types, zones, c) for c in _ordered(zones, solutions, order))
+        result.generate = lambda: (self._build(mol, types, zones, c) for c in _ordered(zones, solutions))
         result.solutions = solutions
         result.build = lambda combo: self._build(mol, types, zones, combo)
         result.mol, result.zone_atoms = mol, [z.atoms for z in zones]
@@ -295,7 +292,8 @@ class TautomerEnumerator:
                 graph.add_edge(a, b, idx=bond.GetIdx())
         zones = []
         for atoms in nx.connected_components(graph):
-            nodes = [a for a in atoms if types[a] in NODE_KIND]
+            # Searched in input atom order
+            nodes = sorted(a for a in atoms if types[a] in NODE_KIND)
             kind = {a: NODE_KIND[types[a]] for a in nodes}
             tokens = (sum(types[a] == DONOR for a in nodes), sum(types[a] == CHARGE_ACCEPTOR for a in nodes))
             sizes = (sum(k == 0 for k in kind.values()), sum(k == 1 for k in kind.values()))
@@ -308,29 +306,30 @@ class TautomerEnumerator:
             zones.append(_Zone(set(atoms), nodes, kind, bonds, adj, tokens, double))
         return zones
 
-    @staticmethod
-    def _node_order(mol, nodes):
-        ranks = list(Chem.CanonicalRankAtoms(mol, breakTies=True))
-        return sorted(nodes, key=lambda a: (ELEMENT_RANK[mol.GetAtomWithIdx(a).GetAtomicNum()], ranks[a]))
-
     def _search(self, zone):
         """Depth-first search over protonation states (slides 16-19); returns (node states, bond orders)."""
         state = _State({n: UNASSIGNED for n in zone.nodes}, {b: 0 for b in zone.bonds}, list(zone.tokens))
         found = []
         if _propagate(zone, state, list(zone.atoms)):
-            self._descend(zone, state, found)
+            self._descend(zone, state, found, set())
         return found
 
-    def _descend(self, zone, state, found):
+    def _descend(self, zone, state, found, seen):
         node, free = None, [0, 0]
         for n in zone.nodes:
             if state.node[n] == UNASSIGNED:
                 node = node if node is not None else n
                 free[zone.kind[n]] += 1
         if node is None:
-            bonds = _kekule(zone, state) if not any(state.tokens) else None
-            if bonds is not None:
-                found.append((tuple(state.node[n] for n in zone.nodes), tuple(bonds[b] for b in zone.bonds)))
+            key = tuple(state.node[n] for n in zone.nodes)
+            if any(state.tokens) or key in seen or _kekule(zone, state) is None:
+                return
+            seen.add(key)
+            # Bonds as settled by the node states alone, without the branched double bonds
+            plain = _State(dict(state.node), {b: 0 for b in zone.bonds}, [0, 0])
+            bonds = _kekule(zone, plain) if _propagate(zone, plain, list(zone.atoms)) else None
+            bonds = bonds or _kekule(zone, state)
+            found.append((key, tuple(bonds[b] for b in zone.bonds)))
             return
         if free[0] < state.tokens[0] or free[1] < state.tokens[1]:
             return
@@ -342,8 +341,17 @@ class TautomerEnumerator:
             child.node[node] = choice
             if choice == PROTONATED:
                 child.tokens[kind] -= 1
-            if _propagate(zone, child, [node]):
-                self._descend(zone, child, found)
+            open_bonds = [(b, n) for b, n in zone.adj[node] if child.bond[b] == 0]
+            if choice == PROTONATED or kind or len(open_bonds) < 2:
+                if _propagate(zone, child, [node]):
+                    self._descend(zone, child, found, seen)
+                continue
+            # Also branches on the acceptor's double bond, in bond order, and drops repeats
+            for b, n in sorted(open_bonds):
+                grand = child.copy()
+                grand.bond[b] = 2
+                if _propagate(zone, grand, [node, n]):
+                    self._descend(zone, grand, found, seen)
 
     def _build(self, mol, types, zones, combo):
         rw = Chem.RWMol(mol)
@@ -507,32 +515,14 @@ def _estimate(zone):
     return prod(comb(sum(k == kind for k in zone.kind.values()), t) for kind, t in enumerate(zone.tokens))
 
 
-def _ordered(zones, solutions, order):
-    """Combinations of zone solutions, protonated first along the node order."""
-    position = {n: i for i, n in enumerate(order)}
-
-    def key(zone, solution):
-        local = sorted(range(len(zone.nodes)), key=lambda k: position[zone.nodes[k]])
-        return tuple(solution[0][k] != PROTONATED for k in local)
-
-    ranked = [sorted(sols, key=lambda s, z=zone: key(z, s)) for zone, sols in zip(zones, solutions)]
-    spans = sorted((min(position[n] for n in z.nodes), max(position[n] for n in z.nodes), i)
-                   for i, z in enumerate(zones))
-    if all(a[1] < b[0] for a, b in zip(spans, spans[1:])):
-        # Zones are not interleaved: the product is already in order
-        seq = [i for _, _, i in spans]
-        for combo in product(*(ranked[i] for i in seq)):
-            out = [None] * len(zones)
-            for i, sol in zip(seq, combo):
-                out[i] = sol
-            yield out
-        return
-    owner = {n: (i, k) for i, z in enumerate(zones) for k, n in enumerate(z.nodes)}
-    slots = [owner[n] for n in order]
-    combos = sorted(product(*(range(len(s)) for s in ranked)),
-                    key=lambda c: tuple(ranked[i][c[i]][0][k] != PROTONATED for i, k in slots))
-    for combo in combos:
-        yield [ranked[i][j] for i, j in enumerate(combo)]
+def _ordered(zones, solutions):
+    """Combinations of zone solutions; the zone holding the lowest numbered atom varies fastest."""
+    seq = sorted(range(len(zones)), key=lambda i: -min(zones[i].atoms))
+    for combo in product(*(solutions[i] for i in seq)):
+        out = [None] * len(zones)
+        for i, sol in zip(seq, combo):
+            out[i] = sol
+        yield out
 
 
 def sanitize(mol):
