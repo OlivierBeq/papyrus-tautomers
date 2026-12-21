@@ -85,6 +85,14 @@ def test_order(smiles, ref):
     assert ours == [Chem.MolToSmiles(Chem.MolFromSmiles(s), isomericSmiles=False) for s in ref]
 
 
+def test_order_ring_closure():
+    # From SMILES, a ring closure bond comes where its digit closes the ring
+    result = TautomerEnumerator(**SET4).enumerate(Chem.MolFromSmiles("c1(nc[nH]c1)C(=O)CCCCCCC(C)C", sanitize=False))
+    ref = ["CC(C)CCCCCCC(=O)C1C=NC=N1", "CC(C)CCCCCCC(=O)C1=NCN=C1", "CC(C)CCCCCCC(=O)C1=NC=NC1",
+          "CC(C)CCCCCCC(=O)c1cnc[nH]1", "CC(C)CCCCCCC(=O)c1c[nH]cn1", "CC(C)CCCCCCC(O)=C1C=NC=N1"]
+    assert [Chem.MolToSmiles(t) for t in result.generate()] == [Chem.CanonSmiles(s) for s in ref]
+
+
 def test_input_kekule_form():
     # The C=[O+] bond of the input stays, so only the aniline ring changes
     assert tautomers("C12=C(C=CC(N(CC)CC)=C1)C(C)=CC(NC3C=CC=CC=3)=[O+]2", **SET4)[0].count == 4
