@@ -139,6 +139,7 @@ class _Zone:
     tokens: tuple  # number of protonated nodes of each kind
     double: set  # bonds double in the input
     rank: dict  # bond index -> position in the bond list
+    kekule_input: bool
 
 
 class _State:
@@ -306,7 +307,8 @@ class TautomerEnumerator:
             double = {b for b in bonds if mol.GetBondWithIdx(b).GetBondType() == DOUBLE}
             rank = {b: mol.GetBondWithIdx(b).GetIntProp(RANK) if mol.GetBondWithIdx(b).HasProp(RANK) else b
                     for b in bonds}
-            zones.append(_Zone(set(atoms), nodes, kind, bonds, adj, tokens, double, rank))
+            zones.append(_Zone(set(atoms), nodes, kind, bonds, adj, tokens, double, rank,
+                               mol.GetBoolProp("_kekule_input")))
         return zones
 
     def _search(self, zone):
@@ -330,7 +332,9 @@ class TautomerEnumerator:
             seen.add(key)
             # Bonds as settled by the node states alone, without the branched double bonds
             plain = _State(dict(state.node), {b: 0 for b in zone.bonds}, [0, 0])
-            bonds = _kekule(zone, plain) if _propagate(zone, plain, list(zone.atoms)) else None
+            # A Kekulé input keeps its double bonds where it can; aromatic input gets its own Kekulé form
+            leaf = _kekule if zone.kekule_input else _first_kekule
+            bonds = leaf(zone, plain) if _propagate(zone, plain, list(zone.atoms)) else None
             bonds = bonds or _kekule(zone, state)
             found.append((key, tuple(bonds[b] for b in zone.bonds)))
             return
@@ -467,6 +471,7 @@ def _perceive(mol):
     aromatic = _aromatic_atoms(mol)
     keep = _onium_systems(mol) if orders else set()
     Chem.Kekulize(mol, clearAromaticFlags=True)
+    mol.SetBoolProp("_kekule_input", orders is not None)
     # Onium ring systems keep the Kekulé form of the input
     for idx in keep:
         mol.GetBondWithIdx(idx).SetBondType(orders[idx])
@@ -660,6 +665,21 @@ def _propagate(zone, state, queue):
         elif not free:
             return False
     return True
+
+
+def _first_kekule(zone, state):
+    """First Kekulé form found trying open bonds in bond order, double before single."""
+    b = min((b for b in zone.bonds if state.bond[b] == 0), key=lambda b: zone.rank[b], default=None)
+    if b is None:
+        return dict(state.bond)
+    for order in (2, 1):
+        child = state.copy()
+        child.bond[b] = order
+        if _propagate(zone, child, list(zone.bonds[b])):
+            bonds = _first_kekule(zone, child)
+            if bonds:
+                return bonds
+    return None
 
 
 def _kekule(zone, state):
