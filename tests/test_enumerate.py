@@ -116,10 +116,22 @@ def test_isotopes_off_donors_kept():
     ("N(C(=O)C[N+]1C=CC(N(C)C)=CC=1)(C2C=CC=CC=2)C3C=CC=CC=3", 1, False),  # unbalanced charges: no tautomers
     (r"CN(C1C=C[N+](CCC[N+]2C=CC(C=NOCC3C(Cl)=CC=CC=3Cl)=CC=2)=CC=1)C", 1, False),
     ("C12C(CCC(=NON3)C1=3)=[N+](N(C4=CC=CC=C4)N=2)[O-]", 1, False),  # N-oxide N+ keeps its charge
+    ("CN(C)c1cc[n+](Cc2ccc(-c3ccc(Cn4cnc(N)c5ncnc4-5)cc3)cc2)cc1", 1, False),  # amine of an H zone unbalances
+    ("CN(C)c1cc[n+](OC(=O)N2CCCCC2)cc1", 2, True),  # not the amine of a zone without mobile H
+    ("CCN(CC)CC[n+]1ccc2c(C)c3[nH]c4ccccc4c3c(C)c2c1", 17, False),  # nor an amine without sp2 neighbours
 ])
 def test_charges(smiles, count, charge):
     result = tautomers(smiles, **SET3)[0]
     assert (result.count, result.charge) == (count, charge)
+
+
+def test_enediol_like_acid():
+    assert tautomers("CNC(=N)C(C(=O)O)=C(O)O", **SET3)[0].count == 2
+
+
+def test_kekule_in_bond_order():
+    forms = tautomers("O=[N+]([O-])c1ccc2ccc3ccc(O)c4ccc1c2c34", **SET3)[1]
+    assert len(forms) == 9 and Chem.CanonSmiles("O=C1C=CC2=C3C1=CC=C1C([N+](=O)[O-])=CC=C(C=C2)C13") in forms
 
 
 def test_input_among_tautomers():
