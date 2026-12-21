@@ -262,6 +262,7 @@ class TautomerEnumerator:
             elif t == DONOR and atom.GetAtomicNum() == 7 and not _is_amide_n(atom):
                 tautomeric.add(i)
         acceptors = {i for i in tautomeric if types[i] == ACCEPTOR}
+        arom = None
         if self.carbon_donor != "Never":
             for atom in mol.GetAtoms():
                 if (atom.GetAtomicNum() != 6 or atom.GetFormalCharge() or not atom.GetTotalNumHs()
@@ -269,8 +270,12 @@ class TautomerEnumerator:
                     continue
                 nbrs = [n.GetIdx() for n in atom.GetNeighbors()]
                 if self.carbon_donor == "BondedToAcceptor(1_3)":
-                    ok = any(m.GetIdx() in acceptors for n in atom.GetNeighbors() for m in n.GetNeighbors()
-                             if m.GetIdx() != atom.GetIdx())
+                    # C-X-acceptor with X outside aromatic rings, double bonded to it or sp2 itself
+                    arom = arom if arom is not None else _kekule_aromatic(mol)
+                    ok = any(m.GetIdx() in acceptors and n.GetIdx() not in arom
+                             and (types.get(n.GetIdx()) in (ACCEPTOR, HYBRID)
+                                  or mol.GetBondBetweenAtoms(n.GetIdx(), m.GetIdx()).GetBondType() == DOUBLE)
+                             for n in atom.GetNeighbors() for m in n.GetNeighbors() if m.GetIdx() != atom.GetIdx())
                 else:
                     ok = sum(n in tautomeric for n in nbrs) >= CARBON_DONOR[self.carbon_donor]
                 if ok:
@@ -434,6 +439,23 @@ def _perceive(mol):
     for atom in mol.GetAtoms():
         atom.SetBoolProp("aromatic", atom.GetIdx() in aromatic)
     return mol
+
+
+def _kekule_aromatic(mol):
+    """Atoms of aromatic rings whose double bonds stay within aromatic rings, as in score.aromatic_atoms."""
+    partner = {}
+    for b in mol.GetBonds():
+        if b.GetBondType() == DOUBLE:
+            partner[b.GetBeginAtomIdx()] = b.GetEndAtomIdx()
+            partner[b.GetEndAtomIdx()] = b.GetBeginAtomIdx()
+    rings = [set(r) for r in mol.GetRingInfo().AtomRings()
+             if all(mol.GetAtomWithIdx(a).GetBoolProp("aromatic") for a in r)]
+    while True:
+        atoms = set().union(*rings) if rings else set()
+        keep = [r for r in rings if all(a not in partner or partner[a] in atoms for a in r)]
+        if len(keep) == len(rings):
+            return atoms
+        rings = keep
 
 
 def _onium_systems(mol):
