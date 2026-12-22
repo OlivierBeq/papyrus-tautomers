@@ -92,6 +92,11 @@ def test_pyrrole_n_takes_the_added_h():
     assert kekulize(mol)[1] == {0}
 
 
+def test_own_kekule_form_where_rdkit_fails():
+    _, forms = tautomers("c1cn[n+]c1")
+    assert forms == ["C1=CN[N+]=C1"]
+
+
 def test_unkekulizable_smiles_fails():
     assert TautomerEnumerator().enumerate(Chem.MolFromSmiles("Oc1cccc1", sanitize=False)).failed
 
