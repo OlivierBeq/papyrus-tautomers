@@ -4,6 +4,7 @@ from rdkit.Chem import rdDepictor
 
 from papyrus_tautomers import TautomerEnumerator
 from papyrus_tautomers.enumerate import mol_from_smiles
+from papyrus_tautomers.score import score
 
 
 def tautomers(smiles, **kwargs):
@@ -44,6 +45,27 @@ SET3 = dict(SET4, amides="Diamides", charges=True)
 ])
 def test_carbon_donors(smiles, count):
     assert tautomers(smiles, **SET4)[0].count == count
+
+
+def test_carbon_donor_next_to_pyridone_ring():
+    # The pyrido[1,2-a]pyrimidinone ring is not aromatic
+    result, _ = tautomers("CC1=CC=CN2C(=O)C=CN=C12", **dict(SET4, carbon_donor="BondedToOneOrMoreTautomericAtom"))
+    assert result.count == 3
+
+
+@pytest.mark.parametrize("carbon_donor,count", [
+    ("BondedToOneOrMoreTautomericAtom", 5),
+    ("BondedToTwoOrMoreTautomericAtoms", 2),
+])
+def test_carbamic_nh_counts_for_carbon_donors(carbon_donor, count):
+    # The NH of a carbamic acid is no amide N, unlike the acetamide NH
+    result, _ = tautomers("CC(=O)NC(CC1=CC=CC=C1)NC(=O)O", **dict(SET4, carbon_donor=carbon_donor))
+    assert result.count == count
+
+
+def test_bridged_furans_aromatic():
+    smiles = "NCC1=C2OC(=C1)C(=O)NCC1=CC=C(C(=O)NCC3=CC=C(C(=O)NC2)O3)O1"
+    assert score(Chem.MolFromSmiles(smiles)) == pytest.approx(34.2)
 
 
 # Reference counts
@@ -106,6 +128,19 @@ def test_n_oxide_acceptor():
 def test_isotopes_off_donors_kept():
     _, forms = tautomers(r"N1(C([2H])([2H])[2H])\C(\SC=C1)=N\C(=S)NC", **SET4)
     assert len(forms) == 2 and all("[2H]" in f for f in forms)
+
+
+def test_isotopes_move_with_h():
+    _, forms = tautomers("[3H]OC1=CC=CC=C1", **SET4)
+    assert set(forms) == {"[3H]Oc1ccccc1", "[3H]C1C=CC=CC1=O", "[3H]C1C=CC(=O)C=C1"}
+    # Isotopes go to newly protonated atoms in atom order, the H that stays keeps its own
+    _, forms = tautomers("[2H]C1(C2=CC=CC=C2)C(C(=O)OC)=C(C)NC(C)=C1C(=O)OC", **SET4)
+    assert len(forms) == 41 and "[2H]C(O)(OC)c1c(C)nc(C)c(C(=O)OC)c1-c1ccccc1" in forms
+
+
+def test_isotope_acid():
+    # A labelled acid H moves between both oxygens
+    assert tautomers("[2H]OC(=O)C1=CC=CC=C1", **SET4)[0].count == 2
 
 
 @pytest.mark.parametrize("smiles,count,charge", [
