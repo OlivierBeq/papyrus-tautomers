@@ -5,7 +5,7 @@ from concurrent.futures import ProcessPoolExecutor
 import pandas as pd
 from rdkit import Chem, RDLogger
 
-from .enumerate import TautomerEnumerator, _five_rings, mol_from_smiles
+from .enumerate import TautomerEnumerator, mol_from_smiles
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -26,6 +26,12 @@ def canon_pair(smiles):
     mol = mol_from_smiles(smiles)
     if mol is None:
         return None, None
+    # RDKit aromaticity can depend on atom order: round trip until the SMILES settles
+    for _ in range(3):
+        again = Chem.MolToSmiles(mol)
+        if again == smiles:
+            break
+        smiles, mol = again, mol_from_smiles(again)
     mol = Chem.RemoveHs(mol, sanitize=False)
     _bridged_furans(mol)
     with_stereo = Chem.MolToSmiles(mol)
@@ -52,6 +58,22 @@ def _bridged_furans(mol):
             for b in bonds:
                 mol.GetBondWithIdx(b).SetIsAromatic(True)
                 mol.GetBondWithIdx(b).SetBondType(Chem.BondType.AROMATIC)
+
+
+def _five_rings(kek):
+    """Furans, thiophenes and pyrroles of a Kekulé form."""
+    atoms = set()
+    for ring in kek.GetRingInfo().AtomRings():
+        if len(ring) != 5:
+            continue
+        doubles = [[b for b in kek.GetAtomWithIdx(a).GetBonds() if b.GetBondType() == Chem.BondType.DOUBLE]
+                   for a in ring]
+        if any(len(d) > 1 or d and d[0].GetOtherAtomIdx(a) not in ring for a, d in zip(ring, doubles)):
+            continue
+        plain = [kek.GetAtomWithIdx(a) for a, d in zip(ring, doubles) if not d]
+        if len(plain) == 1 and plain[0].GetAtomicNum() in (7, 8, 16, 34) and not plain[0].GetFormalCharge():
+            atoms.update(ring)
+    return atoms
 
 
 def ref_groups(ref):
@@ -136,8 +158,9 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
     for t in (result if our_count else ()):
         pair = canon_pair(Chem.MolToSmiles(t))
         ours.append(pair)
-        if scored and pair[1] not in our_scores:
-            our_scores[pair[1]] = score(t)
+        if scored:
+            # Kekulé forms of one structure can score differently
+            our_scores.setdefault(pair[1], []).append(score(t))
     theirs = [canon_pair(s) for s, _ in expected]
     ours_flat = [s for _, s in ours]
     theirs_flat = [s for _, s in theirs]
@@ -147,8 +170,8 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
     row["stereo_ok"] = sorted(s for s, _ in ours) == sorted(s for s, _ in theirs)
     row["ok"] = row["count_ok"] and row["set_ok"]
     if scored:
-        wrong = [(s, y, our_scores[s]) for (_, s), (_, y) in zip(theirs, expected)
-                 if s in our_scores and abs(our_scores[s] - y) > 0.01]
+        wrong = [(s, y, our_scores[s][0]) for (_, s), (_, y) in zip(theirs, expected)
+                 if s in our_scores and all(abs(o - y) > 0.01 for o in our_scores[s])]
         row["score_ok"] = not wrong
         if wrong:
             row["score_diff"] = "; ".join(f"{s} ref={y:g} ours={o:g}" for s, y, o in wrong[:3])
