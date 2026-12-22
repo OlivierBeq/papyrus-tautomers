@@ -8,7 +8,7 @@ import networkx as nx
 import numpy as np
 from rdkit import Chem
 
-from .aromaticity import KEKULE, aromatic_atoms, kekulize
+from .aromaticity import H_ATOMS, KEKULE, aromatic_atoms, kekulize
 from .score import is_amide_n
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
@@ -23,6 +23,7 @@ NODE_KIND = {DONOR: 0, ACCEPTOR: 0, CHARGE_ACCEPTOR: 1, CHARGE_DONOR: 1}  # 0: m
 # Protonated nodes have only single bonds: an H donor with its H, or a neutral amine
 PROTONATED, DEPROTONATED = 1, 2
 RANK = "_bond_rank"
+UNKEKULIZABLE = "_unkekulizable"
 
 
 @dataclass
@@ -32,6 +33,7 @@ class TautomerResult:
     failed: bool = False
     estimate: int = 1
     charge: bool = False  # charges move between tautomers
+    fragment: bool = False  # canonical tautomer picked fragment by fragment
     generate: object = field(default=None, repr=False)
     solutions: list = field(default_factory=list, repr=False)  # per zone
     build: object = field(default=None, repr=False)  # tautomer from one solution per zone
@@ -45,14 +47,14 @@ class TautomerResult:
     def tautomers(self):
         return list(self)
 
-    def canonical(self, fragment=False):
-        """Top scoring tautomer, ties broken by canonical SMILES; fragment scores each zone on its own."""
+    def canonical(self):
+        """Top scoring tautomer, ties broken by canonical SMILES then the highest index."""
         if self.failed:
             return None
         if self.count < 2:
             return next(iter(self))
         first = [s[0] for s in self.solutions]
-        if not fragment:
+        if not self.fragment:
             return self._top_combined(first)
         combo = [sols[_best(self.build(first[:i] + [s] + first[i + 1:]) for s in sols)[1]]
                  for i, sols in enumerate(self.solutions)]
@@ -83,7 +85,7 @@ class TautomerResult:
                     for i, s in zip(group, state):
                         combo[i] = s
                 combos.append(combo)
-            return _best(self.build(c) for c in combos)[0]
+            return _best((self.build(c) for c in combos), [self._index(c) for c in combos])[0]
         # Too many ties to compare: settle one group at a time
         combo = list(first)
         for group, states in zip(groups, tops):
@@ -93,8 +95,15 @@ class TautomerResult:
                 for i, s in zip(group, state):
                     trial[i] = s
                 options.append(trial)
-            combo = options[_best(self.build(c) for c in options)[1]]
+            combo = options[_best((self.build(c) for c in options), [self._index(c) for c in options])[1]]
         return self.build(combo)
+
+    def _index(self, combo):
+        """Sort key following the tautomer index of a combination."""
+        if not hasattr(self, "_positions"):
+            self._positions = [{s: j for j, s in enumerate(sols)} for sols in self.solutions]
+        seq = sorted(range(len(combo)), key=lambda i: -min(self.zone_atoms[i]))
+        return tuple(self._positions[i][combo[i]] for i in seq)
 
 
 def _zone_groups(mol, zone_atoms, varied):
@@ -118,8 +127,11 @@ def _zone_groups(mol, zone_atoms, varied):
     return list(groups.values())
 
 
-def _best(mols):
-    """The top scoring molecule and its position, ties broken by the smallest canonical SMILES without stereo."""
+def _best(mols, keys=None):
+    """The top scoring molecule and its position, ties broken by the smallest canonical SMILES without stereo.
+
+    Equal SMILES go to the highest tautomer index, given by keys or else by position.
+    """
     from .canon import canonical_smiles
     from .score import score
     best, tops = None, []
@@ -129,7 +141,11 @@ def _best(mols):
             best, tops = value, [(mol, i)]
         elif value == best:
             tops.append((mol, i))
-    return tops[0] if len(tops) == 1 else min(tops, key=lambda t: canonical_smiles(t[0]))
+    if len(tops) == 1:
+        return tops[0]
+    smiles = [canonical_smiles(m) for m, _ in tops]
+    low = min(smiles)
+    return max((t for t, s in zip(tops, smiles) if s == low), key=lambda t: keys[t[1]] if keys else t[1])
 
 
 @dataclass
@@ -148,11 +164,14 @@ class TautomerEnumerator:
     """Enumerate tautomers of molecules and pick their canonical tautomer."""
 
     def __init__(self, max_tautomers=10000, estimate=True, carbon_donor="Never",
-                 sp2_acceptors=False, amides="All", charges=False, isotopes=False):
+                 sp2_acceptors=False, amides="All", charges=False, isotopes=False, max_to_try=0, fragment=False):
         if carbon_donor not in CARBON_DONOR or amides not in AMIDES:
             raise ValueError("unknown option")
         self.max_tautomers = max_tautomers
         self.estimate = estimate
+        self.max_to_try = max_to_try
+        # Fragment-based canonical tautomer
+        self.fragment = fragment
         self.carbon_donor = carbon_donor
         self.sp2_acceptors = sp2_acceptors
         self.amides = amides
@@ -161,6 +180,8 @@ class TautomerEnumerator:
 
     def enumerate(self, mol):
         mol = self._prepare(_rank_bonds(mol))
+        if mol.HasProp(UNKEKULIZABLE):
+            return TautomerResult(failed=True)
         types = self._atom_types(mol)
         if self.charges:
             if not _charges_balanced(mol, types):
@@ -168,13 +189,17 @@ class TautomerEnumerator:
                 return TautomerResult(generate=lambda: iter([mol]))
             _charge_types(mol, types)
         zones = self._zones(mol, types)
-        result = TautomerResult(estimate=prod(_estimate(z) for z in zones))
-        if self.max_tautomers and self.estimate and result.estimate > self.max_tautomers:
+        estimates = [_estimate(z) for z in zones]
+        result = TautomerResult(estimate=prod(estimates), fragment=self.fragment and len(zones) > 1)
+        if (self.max_tautomers or 0) > 0 and self.estimate and (
+                not result.fragment and result.estimate > self.max_tautomers
+                or any(e > self.max_tautomers for e in estimates)):
             result.failed = True
             return result
-        solutions = [self._search(z, types) for z in zones]
+        solutions = [_Fragment(z, types, self.max_to_try).run() for z in zones]
         result.count = prod(len(s) for s in solutions)
-        if self.max_tautomers and result.count > self.max_tautomers:
+        # The fragment-based canonical tautomer never checks the true count
+        if (self.max_tautomers or 0) > 0 and result.count > self.max_tautomers and not self.fragment:
             result.failed = True
             return result
         result.charge = any(len({tuple(st for n, st in zip(z.nodes, s[0]) if z.kind[n]) for s in sols}) > 1
@@ -193,7 +218,7 @@ class TautomerEnumerator:
             for atom in plain.GetAtoms():
                 if atom.GetAtomicNum() == 1:
                     atom.SetIsotope(0)
-            plain = _perceive(Chem.RemoveHs(plain, sanitize=False))
+            plain = _perceive(_remove_hs(plain))
             heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() != 1]
             donors = set(heavy)
             if len(heavy) == plain.GetNumAtoms():
@@ -206,7 +231,7 @@ class TautomerEnumerator:
                         isos = n.GetProp("_iso") + " " if n.HasProp("_iso") else ""
                         n.SetProp("_iso", isos + str(atom.GetIsotope()))
                     atom.SetIsotope(0)
-        mol = Chem.RemoveHs(mol, sanitize=False)
+        mol = _remove_hs(mol)
         for atom in mol.GetAtoms():
             if atom.GetAtomicNum() == 7 and not atom.GetFormalCharge() and any(
                     b.GetBondType() == DOUBLE and b.GetOtherAtom(atom).GetAtomicNum() == 8 for b in atom.GetBonds()) \
@@ -296,11 +321,6 @@ class TautomerEnumerator:
                     for b in bonds}
             zones.append(_Zone(set(atoms), nodes, kind, bonds, adj, tokens, double, rank))
         return zones
-
-    @staticmethod
-    def _search(zone, types):
-        """Solutions of a zone, as (node states, bond orders), in tautomer index order."""
-        return _Fragment(zone, types).run()
 
     def _build(self, mol, types, zones, combo):
         rw = Chem.RWMol(mol)
@@ -455,10 +475,32 @@ def _charges_balanced(mol, types):
     return True
 
 
+def _remove_hs(mol):
+    for atom in mol.GetAtoms():
+        atom.SetIntProp(H_ATOMS, sum(n.GetAtomicNum() == 1 for n in atom.GetNeighbors()))
+    return Chem.RemoveHs(mol, sanitize=False)
+
+
 def _perceive(mol):
     """Sanitize and Kekulize, marking ring atoms aromatic."""
     orders = None if any(b.GetIsAromatic() for b in mol.GetBonds()) else [b.GetBondType() for b in mol.GetBonds()]
     own = kekulize(mol) if orders is None else None
+    if own and own[2]:
+        if not mol.GetNumConformers():
+            # The SMILES reader rejects the record
+            mol.SetBoolProp(UNKEKULIZABLE, True)
+            for atom in mol.GetAtoms():
+                atom.SetBoolProp("aromatic", False)
+            return mol
+        # The SD reader leaves such ring systems single
+        for idx in own[2]:
+            bond = mol.GetBondWithIdx(idx)
+            bond.SetBondType(SINGLE)
+            bond.SetIsAromatic(False)
+        for atom in mol.GetAtoms():
+            if atom.GetIsAromatic() and not any(b.GetIsAromatic() for b in atom.GetBonds()):
+                atom.SetIsAromatic(False)
+        mol.UpdatePropertyCache(strict=False)
     sanitize(mol)
     rekekulized = [b.GetIdx() for b in mol.GetBonds() if b.GetIsAromatic()]
     Chem.Kekulize(mol, clearAromaticFlags=True)
@@ -581,8 +623,9 @@ def _all_oxygens(atom):
 class _Fragment:
     """Depth-first search over the donor and acceptor sites of one zone."""
 
-    def __init__(self, zone, types):
+    def __init__(self, zone, types, max_to_try=0):
         self.zone = zone
+        self.max_to_try, self.tries = max_to_try, 0
         self.sites = list(zone.nodes)
         self.bonds = {a: sorted(zone.adj[a], key=lambda bn: zone.rank[bn[0]]) for a in zone.atoms}
         # Charge donors count as donors and charge acceptors as acceptors
@@ -603,12 +646,15 @@ class _Fragment:
             return self._leaf(state)
         site = self.sites[depth]
         for k in range(-1, len(self.bonds[site])):
+            if self._stopped():
+                return
             child = _copy(state)
             ok = self._donor(child, site) if k < 0 else self._acceptor(child, site, k)
             if ok and self._spread(child, site):
                 self._descend(depth + 1, child)
 
     def _leaf(self, state):
+        self.tries += 1
         key = tuple(PROTONATED if state[0][s] == "D" else DEPROTONATED for s in self.sites)
         # The pattern counts as seen even if its bonds then fail
         if key in self.seen:
@@ -683,10 +729,15 @@ class _Fragment:
         state[2][1] += 1
         return True
 
+    def _stopped(self):
+        return 0 < self.max_to_try <= self.tries
+
     def _spread(self, state, a):
-        return all(n in state[0] or self._assign(state, n) for _, n in self.bonds[a])
+        return not self._stopped() and all(n in state[0] or self._assign(state, n) for _, n in self.bonds[a])
 
     def _assign(self, state, x):
+        if self._stopped():
+            return False
         bonds = self.bonds[x]
         double = sum(state[1][b] == 2 for b, _ in bonds)
         open_ = [(b, n) for b, n in bonds if state[1][b] == 0]

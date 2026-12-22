@@ -6,6 +6,7 @@ import pandas as pd
 from rdkit import Chem, RDLogger
 
 from .enumerate import TautomerEnumerator, mol_from_smiles
+from .io import written_count
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -94,7 +95,7 @@ def ref_groups(ref):
     return groups
 
 
-def compare_canonical(mol_id, smiles, expected, enumerator=None, fragment=False):
+def compare_canonical(mol_id, smiles, expected, enumerator=None):
     """Compare our canonical tautomer and count with the reference; expected is None when it failed."""
     enumerator = enumerator or TautomerEnumerator()
     row = {"molecule_id": mol_id, "smiles": smiles, "ref_failed": expected is None}
@@ -105,7 +106,7 @@ def compare_canonical(mol_id, smiles, expected, enumerator=None, fragment=False)
     row["smiles"] = Chem.MolToSmiles(mol)
     try:
         result = enumerator.enumerate(read_input(smiles, sanitize=False))
-        canonical = result.canonical(fragment)
+        canonical = result.canonical()
     except Exception as exc:
         row.update(error=f"{type(exc).__name__}: {exc}", ok=False)
         return row
@@ -115,7 +116,7 @@ def compare_canonical(mol_id, smiles, expected, enumerator=None, fragment=False)
         return row
     ref_smiles, ref_count = expected
     row["ref_count"] = ref_count or 1
-    row["count_ok"] = row["ref_count"] == result.count
+    row["count_ok"] = row["ref_count"] == written_count(result.count)
     ours, theirs = canon_pair(Chem.MolToSmiles(canonical))[1], canon_pair(ref_smiles)[1]
     row["canonical_ok"] = ours == theirs
     row["ok"] = row["count_ok"] and row["canonical_ok"]
@@ -183,9 +184,9 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
 
 def _compare_chunk(args):
     items, options, canonical = args
-    enumerator = TautomerEnumerator(**options)
+    enumerator = TautomerEnumerator(**options, fragment=bool(canonical))
     if canonical is not None:
-        return [compare_canonical(*item, enumerator, fragment=canonical) for item in items]
+        return [compare_canonical(*item, enumerator) for item in items]
     return [compare_one(*item, enumerator) for item in items]
 
 

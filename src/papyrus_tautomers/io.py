@@ -17,6 +17,12 @@ def read_table(path):
     return df
 
 
+def written_count(count):
+    """A count as tables hold it: its low 32 bits as a signed int, 2147483647 when negative."""
+    low = count & 0xFFFFFFFF
+    return 2147483647 if low >= 2 ** 31 else low
+
+
 def to_records(mol_id, result, smiles=None):
     """Table rows; a molecule without tautomers keeps empty index and count."""
     if result.failed:
@@ -25,4 +31,4 @@ def to_records(mol_id, result, smiles=None):
         return [{"molecule_id": mol_id, "Smiles": smiles or Chem.MolToSmiles(result.tautomers[0]),
                  "TautomerIndex": None, "NumberOfTautomers": None}]
     return [{"molecule_id": mol_id, "Smiles": Chem.MolToSmiles(t), "TautomerIndex": i,
-             "NumberOfTautomers": result.count} for i, t in enumerate(result.tautomers, 1)]
+             "NumberOfTautomers": written_count(result.count)} for i, t in enumerate(result.tautomers, 1)]

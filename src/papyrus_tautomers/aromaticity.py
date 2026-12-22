@@ -1,10 +1,14 @@
 """Ring-based Hückel aromaticity on Kekulé bond orders."""
 
+from collections import deque
+from functools import lru_cache
+
 from rdkit import Chem
 
 SINGLE, DOUBLE, TRIPLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE, Chem.BondType.TRIPLE
 RANK = "_bond_rank"
 KEKULE = "_kekule_order"  # bond order of the Kekulé form built for aromatic input
+H_ATOMS = "_h_atoms"  # explicit H atoms an atom had before they were removed
 ORDERS = {1: SINGLE, 2: DOUBLE, 3: TRIPLE}
 LONE_PAIR_TYPES = {7, 8, 15, 16, 33, 34, 52, 83}
 GROUPS = {1: 1, 3: 1, 11: 1, 19: 1, 37: 1, 55: 1, 4: 2, 12: 2, 20: 2, 38: 2, 56: 2, 5: 13, 13: 13, 31: 13, 49: 13,
@@ -31,17 +35,13 @@ def kekule(mol):
 def kekulize(mol):
     """Bond orders for the aromatic bonds of a parsed molecule, with the atoms that get an H.
 
-    Returns ({bond index: order}, {atom index}) or None if a fragment cannot be kekulized.
+    Returns ({bond index: order}, {atom index}, [bonds of fragments that failed]).
     """
     arom = [b.GetIdx() for b in mol.GetBonds() if b.GetIsAromatic()]
     if not arom:
-        return {}, set()
+        return {}, set(), []
     arom.sort(key=lambda i: _rank(mol.GetBondWithIdx(i)))
-    sizes = {}
-    for ring in Chem.GetSymmSSSR(Chem.Mol(mol)):
-        for a in ring:
-            sizes[a] = min(sizes.get(a, 99), len(ring))
-    orders, hydrogens, left = {}, set(), set(arom)
+    orders, hydrogens, failed, left = {}, set(), [], set(arom)
     while left:
         # Fragments of aromatic bonds, breadth first from the lowest bond
         start = next(b for b in arom if b in left)
@@ -59,16 +59,43 @@ def kekulize(mol):
         frag.sort(key=lambda i: _rank(mol.GetBondWithIdx(i)))
         result = _kekulize_fragment(mol, frag, hydrogens)
         if result is None:
-            n = next((a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 7 and a.GetDegree() == 2
-                      and sizes.get(a.GetIdx(), 0) % 2), None)
-            if n is None:
-                return None
-            hydrogens.add(n)
-            result = _kekulize_fragment(mol, frag, hydrogens)
-            if result is None:
-                return None
-        orders.update(result)
-    return orders, hydrogens
+            n = _odd_ring_n(mol, frag)
+            if n is not None:
+                hydrogens.add(n)
+                result = _kekulize_fragment(mol, frag, hydrogens)
+        if result is None:
+            failed.extend(frag)
+        else:
+            orders.update(result)
+    return orders, hydrogens, failed
+
+
+def _odd_ring_n(mol, frag):
+    """First N of degree 2 in the fragment whose smallest ring over the fragment's bonds is odd."""
+    fragset = set(frag)
+    atoms = sorted({a for b in frag for a in (mol.GetBondWithIdx(b).GetBeginAtomIdx(),
+                                               mol.GetBondWithIdx(b).GetEndAtomIdx())})
+    for i in atoms:
+        atom = mol.GetAtomWithIdx(i)
+        degree = atom.GetDegree() + (atom.GetIntProp(H_ATOMS) if atom.HasProp(H_ATOMS) else 0)
+        if atom.GetAtomicNum() != 7 or degree != 2:
+            continue
+        first = min(atom.GetBonds(), key=_rank)
+        if first.GetIdx() not in fragset:
+            continue
+        # Shortest way round from one end of the first bond to the other
+        u, v = first.GetBeginAtomIdx(), first.GetEndAtomIdx()
+        dist, queue = {u: 0}, deque([u])
+        while queue and v not in dist:
+            x = queue.popleft()
+            for b in sorted(mol.GetAtomWithIdx(x).GetBonds(), key=_rank):
+                y = b.GetOtherAtomIdx(x)
+                if b.GetIdx() in fragset and b.GetIdx() != first.GetIdx() and y not in dist:
+                    dist[y] = dist[x] + 1
+                    queue.append(y)
+        if v in dist and (dist[v] + 1) % 2:
+            return i
+    return None
 
 
 def _kekulize_fragment(mol, frag, hydrogens):
@@ -152,7 +179,7 @@ def _limits(atom, frag, added_h):
     """Most single and double aromatic bonds the atom may take."""
     a = sum(b.GetIdx() in frag for b in atom.GetBonds())
     others = [b.GetBondType() for b in atom.GetBonds() if b.GetIdx() not in frag]
-    h = 1 if added_h else atom.GetNumExplicitHs()
+    h = atom.GetNumExplicitHs() + added_h
     s = others.count(SINGLE) + (h if h > 0 else 0)
     d, t = others.count(DOUBLE), others.count(TRIPLE)
     deg = atom.GetDegree()
@@ -222,29 +249,193 @@ def _rank(bond):
 
 
 def ring_bonds(mol):
-    """Smallest rings as bond index lists, in ring order."""
-    out = []
-    for atoms in Chem.GetSSSR(Chem.Mol(mol)):
-        atoms = list(atoms)
-        ring = set(atoms)
-        bonds = [b.GetIdx() for b in mol.GetBonds() if b.GetBeginAtomIdx() in ring and b.GetEndAtomIdx() in ring
-                 and _on_cycle(atoms, b)]
-        out.append(sorted(bonds, key=lambda i: _rank(mol.GetBondWithIdx(i))))
-    # Each ring bond not yet covered, in bond order, brings in its smallest ring
-    ordered, covered = [], set()
-    for b in sorted((b for r in out for b in r), key=lambda i: _rank(mol.GetBondWithIdx(i))):
-        if b in covered:
+    """Ring set for aromaticity, as bond index lists in bond order."""
+    order = [b.GetIdx() for b in sorted(mol.GetBonds(), key=_rank)]
+    ends = tuple((mol.GetBondWithIdx(b).GetBeginAtomIdx(), mol.GetBondWithIdx(b).GetEndAtomIdx()) for b in order)
+    rings = _ring_set(mol.GetNumAtoms(), ends)
+    return [[order[i] for i in sorted(r)] for r in rings]
+
+
+@lru_cache(maxsize=4096)
+def _ring_set(n_atoms, ends):
+    """ring_bonds over bonds 0..n-1 given in bond order."""
+    lists = [[] for _ in range(n_atoms)]
+    for i, (u, v) in enumerate(ends):
+        lists[u].append(i)
+        lists[v].append(i)
+    ring_set, n_frags = _ring_bonds(n_atoms, ends, lists)
+    expected = len(ends) - n_atoms + n_frags
+    rings = []
+
+    def existing(ring):
+        return any(r <= ring for r in rings)
+
+    uncovered = set(ring_set)
+    for b in sorted(ring_set):
+        if len(rings) >= expected:
+            break
+        if b in uncovered:
+            ring = _smallest_ring(b, ring_set, ends, lists)
+            if ring:
+                rings.append(ring)
+                uncovered -= ring
+    while len(rings) < expected:
+        best = None
+        for b in sorted(ring_set):
+            ring = _smallest_ring(b, ring_set, ends, lists)
+            if ring and existing(ring):
+                ring = _smallest_ring(b, ring_set - (ring - {b}), ends, lists)
+                if not ring or existing(ring):
+                    continue
+            if ring and (best is None or len(ring) < len(best)):
+                best = ring
+        if best is None:
+            break
+        rings.append(best)
+    assemblies = _assemblies(ring_set, ends, lists)
+    if len(rings) < 2 or len(rings) <= len(assemblies) or len(assemblies) >= 100:
+        return tuple(rings)
+    for assembly in assemblies:
+        counted = []
+        for ring in rings:
+            if ring & assembly:
+                counted.append(ring)
+            if ring >= assembly:
+                break
+        if len(counted) < 2:
             continue
-        ring = min((r for r in out if b in r and r not in ordered), key=len, default=None)
-        if ring is not None:
-            ordered.append(ring)
-            covered.update(ring)
-    return ordered + [r for r in out if r not in ordered]
+        max_size = max(len(r) for r in counted)
+        single = {b for b in assembly if sum(b in r for r in counted) == 1}
+        if len(counted) == 2 and len(assembly - single) <= 1:
+            continue
+        start = len(single)
+        for b in sorted(single):
+            if b not in single:
+                continue
+            ring = _smallest_ring(b, single, ends, lists)
+            if not ring or len(ring) < 3:
+                continue
+            if len(ring) <= max_size and not existing(ring):
+                rings.append(ring)
+                single -= ring
+            if not single or len(ring) == start:
+                break
+    return tuple(rings)
 
 
-def _on_cycle(atoms, bond):
-    i, j = atoms.index(bond.GetBeginAtomIdx()), atoms.index(bond.GetEndAtomIdx())
-    return abs(i - j) in (1, len(atoms) - 1)
+def _ring_bonds(n_atoms, ends, lists):
+    """Bonds on a cycle, and the number of fragments, isolated atoms included."""
+    seen_atoms, seen_bonds, ring, frags = set(), set(), set(), 0
+    for start in range(len(ends)):
+        if start in seen_bonds:
+            continue
+        frags += 1
+        order, depth = _bfs(start, None, ends, lists)
+        visited = set()
+        for b in order:
+            seen_bonds.add(b)
+            u, v = ends[b]
+            if u in seen_atoms and v in seen_atoms:
+                trace = _trace(b, visited, depth, ends, lists, None)
+                ring |= trace or {b}
+            seen_atoms.update((u, v))
+            visited.add(b)
+    frags += n_atoms - len(seen_atoms)
+    return frozenset(ring), frags
+
+
+def _bfs(start, allowed, ends, lists):
+    """Breadth-first bond order from start: each bond queues its first atom's bonds, then its second's."""
+    depth, order, queue = {start: 1}, [], deque([start])
+    while queue:
+        b = queue.popleft()
+        order.append(b)
+        for a in ends[b]:
+            for nb in lists[a]:
+                if nb not in depth and (allowed is None or nb in allowed):
+                    depth[nb] = depth[b] + 1
+                    queue.append(nb)
+    return order, depth
+
+
+def _trace(closure, visited, depth, ends, lists, allowed):
+    """The ring a closure bond makes, walking both ends back along the shallowest visited bonds."""
+    ring = {closure}
+    x, y = ends[closure]
+
+    def joined(p, q):
+        return next((b for b in lists[p] if b in visited and q in ends[b] and b not in ring), None)
+
+    def step(p):
+        best = None
+        for b in lists[p]:
+            if b in visited and b not in ring and (best is None or depth[b] <= depth[best]):
+                best = b
+        if best is None:
+            return None
+        ring.add(best)
+        u, v = ends[best]
+        return v if u == p else u
+
+    for _ in range(len(ends)):
+        if x == y:
+            return ring
+        b = joined(x, y)
+        if b is not None:
+            ring.add(b)
+            return ring
+        x = step(x)
+        if x is None:
+            return None
+        if x == y:
+            return ring
+        b = joined(x, y)
+        if b is not None:
+            ring.add(b)
+            return ring
+        y = step(y)
+        if y is None:
+            return None
+    return None
+
+
+def _smallest_ring(bond, allowed, ends, lists):
+    """Smallest ring through bond over the allowed bonds, the first closure winning ties."""
+    if bond not in allowed:
+        return None
+    order, depth = _bfs(bond, allowed, ends, lists)
+    seen, visited, best, best_depth = set(), set(), None, None
+    for b in order:
+        if best is not None and depth[b] > best_depth:
+            break
+        u, v = ends[b]
+        if u in seen and v in seen:
+            ring = _trace(b, visited, depth, ends, lists, allowed)
+            if ring and bond in ring and (best is None or len(ring) < len(best)):
+                best, best_depth = frozenset(ring), depth[b]
+        seen.update((u, v))
+        visited.add(b)
+    return best
+
+
+def _assemblies(ring_set, ends, lists):
+    """Ring bonds joined through shared atoms, from the lowest bond."""
+    out, left = [], set(ring_set)
+    for start in sorted(ring_set):
+        if start not in left:
+            continue
+        left.discard(start)
+        group, queue = {start}, deque([start])
+        while queue:
+            b = queue.popleft()
+            for a in ends[b]:
+                for nb in lists[a]:
+                    if nb in left:
+                        left.discard(nb)
+                        group.add(nb)
+                        queue.append(nb)
+        out.append(frozenset(group))
+    return out
 
 
 def _valid(atom):
@@ -261,7 +452,7 @@ def _valid(atom):
         if deg >= 3 and len(doubles) == 1:
             return False
         if deg == 3 and len(doubles) == 2:
-            return any(b.GetOtherAtom(atom).GetAtomicNum() == 8 for b in list(atom.GetBonds())[:3]
+            return any(b.GetOtherAtom(atom).GetAtomicNum() == 8 for b in sorted(atom.GetBonds(), key=_rank)[:3]
                        if b.GetBondType() == DOUBLE) or s < 5
         return s < 5
     if t == 8:
@@ -332,7 +523,8 @@ def _test(mol, bonds, aromatic):
             else:
                 e = _pi_electrons(atom, aromatic)
             if e == 0 and first and atom.GetAtomicNum() > 9:
-                nxt = next((b for b in atom.GetBonds() if b.GetIdx() != idx and b.GetIdx() in ring), None)
+                nxt = next((b for b in sorted(atom.GetBonds(), key=_rank) if b.GetIdx() != idx and b.GetIdx() in ring),
+                           None)
                 if nxt is not None and _is_pi(nxt, aromatic):
                     e = 1
             if e == 0:
@@ -399,7 +591,9 @@ def aromatic_atoms(mol):
 def smallest_rings(mol):
     """Size of each ring atom's smallest ring."""
     sizes = {}
-    for ring in Chem.GetSSSR(Chem.Mol(mol)):
-        for a in ring:
+    for ring in ring_bonds(mol):
+        atoms = {a for b in ring for a in (mol.GetBondWithIdx(b).GetBeginAtomIdx(),
+                                           mol.GetBondWithIdx(b).GetEndAtomIdx())}
+        for a in atoms:
             sizes[a] = min(sizes.get(a, 99), len(ring))
     return sizes

@@ -54,5 +54,5 @@ def test_canonical_no_tautomers():
 def test_fragment_canonical():
     # Two independent zones: each picks its own best form
     mol = Chem.MolFromSmiles("Oc1ccccn1.CC(=O)NC")
-    result = TautomerEnumerator().enumerate(mol)
-    assert Chem.MolToSmiles(result.canonical(fragment=True)) == Chem.MolToSmiles(result.canonical())
+    fragment = TautomerEnumerator(fragment=True).enumerate(mol).canonical()
+    assert Chem.MolToSmiles(fragment) == Chem.MolToSmiles(TautomerEnumerator().enumerate(mol).canonical())
