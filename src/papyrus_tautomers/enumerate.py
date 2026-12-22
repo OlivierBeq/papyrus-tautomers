@@ -205,10 +205,14 @@ class TautomerEnumerator:
             heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() != 1]
             donors = set(heavy)
             if len(heavy) == plain.GetNumAtoms():
-                donors = {heavy[i] for i, t in self._atom_types(plain).items() if t == DONOR}
+                donors = {heavy[i] for i, t in self._atom_types(plain, acids=False).items() if t == DONOR}
             for atom in mol.GetAtoms():
                 if atom.GetAtomicNum() == 1 and (not atom.GetDegree() or any(
                         n.GetIdx() in donors for n in atom.GetNeighbors())):
+                    # The donor carries its isotopes along with the H it gives away
+                    for n in atom.GetNeighbors():
+                        isos = n.GetProp("_iso") + " " if n.HasProp("_iso") else ""
+                        n.SetProp("_iso", isos + str(atom.GetIsotope()))
                     atom.SetIsotope(0)
         mol = Chem.RemoveHs(mol, sanitize=False)
         for atom in mol.GetAtoms():
@@ -223,16 +227,17 @@ class TautomerEnumerator:
             atom.SetNoImplicit(True)
         return mol
 
-    def _atom_types(self, mol):
+    def _atom_types(self, mol, acids=True):
         types = {}
         for atom in mol.GetAtoms():
             types[atom.GetIdx()] = _atom_type(atom)
-        # Carboxylic acids, carboxylates and C=C(OH)2 are not tautomerized
+        # Carboxylic acids, carboxylates and C=C(OH)2 are not tautomerized, unless their H is an isotope
         for atom in mol.GetAtoms():
-            if atom.GetAtomicNum() != 6:
+            if atom.GetAtomicNum() != 6 or not acids:
                 continue
             oxygens = [n for n in atom.GetNeighbors() if n.GetAtomicNum() == 8]
-            if len(oxygens) == 2 and all(types[o.GetIdx()] != OTHER or o.GetFormalCharge() == -1 for o in oxygens):
+            if len(oxygens) == 2 and all(types[o.GetIdx()] != OTHER or o.GetFormalCharge() == -1 for o in oxygens) \
+                    and not any(o.HasProp("_iso") and o.GetProp("_iso").strip("0 ") for o in oxygens):
                 for idx in [o.GetIdx() for o in oxygens] + [atom.GetIdx()]:
                     types[idx] = OTHER
         for atom in mol.GetAtoms():
@@ -362,6 +367,8 @@ class TautomerEnumerator:
 
     def _build(self, mol, types, zones, combo):
         rw = Chem.RWMol(mol)
+        isotopes = {a.GetIdx(): [int(i) for i in a.GetProp("_iso").split()] for a in mol.GetAtoms()
+                    if a.HasProp("_iso")}
         for zone, (nodes, bonds) in zip(zones, combo):
             for idx, order in zip(zone.bonds, bonds):
                 bond = rw.GetBondWithIdx(idx)
@@ -385,13 +392,48 @@ class TautomerEnumerator:
                 hs = atom.GetTotalNumHs() - (types[atom_idx] == DONOR) + (s == PROTONATED)
                 atom.SetNoImplicit(True)
                 atom.SetNumExplicitHs(hs)
+            _move_isotopes(rw, types, zone, nodes, isotopes)
         out = rw.GetMol()
         sanitize(out)
         if out.GetNumConformers() and not out.GetConformer().Is3D():
             _stereo_from_coords(out)
         else:
             Chem.AssignStereochemistry(out, cleanIt=True, force=True)
-        return out
+        return _add_isotopes(out, isotopes) if any(isotopes.values()) else out
+
+
+def _move_isotopes(rw, types, zone, nodes, isotopes):
+    """Hand the H that donors give away, isotopes first, to newly protonated atoms in atom order."""
+    lost = [a for a, s in zip(zone.nodes, nodes) if not zone.kind[a] and types[a] == DONOR and s != PROTONATED]
+    gained = [a for a, s in zip(zone.nodes, nodes) if not zone.kind[a] and types[a] != DONOR and s == PROTONATED]
+    tokens = []
+    for a in lost:
+        isos = isotopes.get(a, [])
+        tokens.append(isos.pop(isos.index(max(isos))) if isos else 0)
+    for a, iso in zip(gained, tokens):
+        if iso:
+            isotopes.setdefault(a, []).append(iso)
+
+
+def _add_isotopes(mol, isotopes):
+    """Isotopic H as explicit atoms, placed on their heavy atom."""
+    rw = Chem.RWMol(mol)
+    conf = rw.GetConformer() if rw.GetNumConformers() else None
+    for idx, isos in isotopes.items():
+        atom = rw.GetAtomWithIdx(idx)
+        for iso in isos:
+            if not iso:
+                continue
+            h = Chem.Atom(1)
+            h.SetIsotope(iso)
+            hi = rw.AddAtom(h)
+            rw.AddBond(idx, hi, SINGLE)
+            atom.SetNumExplicitHs(atom.GetNumExplicitHs() - 1)
+            if conf is not None:
+                conf.SetAtomPosition(hi, conf.GetAtomPosition(idx))
+    out = rw.GetMol()
+    out.UpdatePropertyCache(strict=False)
+    return out
 
 
 def _stereo_from_coords(mol):
