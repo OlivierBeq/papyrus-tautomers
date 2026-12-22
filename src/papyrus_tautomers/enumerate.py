@@ -263,7 +263,7 @@ class TautomerEnumerator:
             atom = mol.GetAtomWithIdx(i)
             if t in (ACCEPTOR, HYBRID) and not (atom.GetAtomicNum() == 6 and atom.GetBoolProp("aromatic")):
                 tautomeric.add(i)
-            elif t == DONOR and atom.GetAtomicNum() == 7 and not _is_amide_n(atom):
+            elif t == DONOR and atom.GetAtomicNum() == 7 and not _is_amide_n(atom, types):
                 tautomeric.add(i)
         acceptors = {i for i in tautomeric if types[i] == ACCEPTOR}
         arom = {a.GetIdx() for a in mol.GetAtoms() if a.GetBoolProp("aromatic")}
@@ -672,8 +672,9 @@ def _atom_type(atom):
 
 
 
-def _is_amide_n(atom):
-    return any(n.GetAtomicNum() == 6 and any(
+def _is_amide_n(atom, types=None):
+    """N on a C=O carbon; with types, carbons of acids left out of tautomerism do not count."""
+    return any(n.GetAtomicNum() == 6 and (types is None or types[n.GetIdx()] != OTHER) and any(
         b.GetBondType() == DOUBLE and b.GetOtherAtom(n).GetAtomicNum() == 8 for b in n.GetBonds())
         for n in atom.GetNeighbors())
 
