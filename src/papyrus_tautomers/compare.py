@@ -5,7 +5,7 @@ from concurrent.futures import ProcessPoolExecutor
 import pandas as pd
 from rdkit import Chem, RDLogger
 
-from .enumerate import TautomerEnumerator, mol_from_smiles
+from .enumerate import TautomerEnumerator, _five_rings, mol_from_smiles
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -27,11 +27,31 @@ def canon_pair(smiles):
     if mol is None:
         return None, None
     mol = Chem.RemoveHs(mol, sanitize=False)
+    _bridged_furans(mol)
     with_stereo = Chem.MolToSmiles(mol)
     Chem.RemoveStereochemistry(mol)
     for bond in mol.GetBonds():
         bond.SetBondDir(Chem.BondDir.NONE)
     return with_stereo, Chem.MolToSmiles(mol)
+
+
+def _bridged_furans(mol):
+    """Mark aromatic the furans RDKit leaves aliphatic depending on atom order, so SMILES stay canonical."""
+    Chem.GetSymmSSSR(mol)
+    kek = Chem.Mol(mol)
+    try:
+        Chem.Kekulize(kek, clearAromaticFlags=True)
+    except Chem.rdchem.KekulizeException:
+        return
+    atoms = _five_rings(kek)
+    info = mol.GetRingInfo()
+    for ring, bonds in zip(info.AtomRings(), info.BondRings()):
+        if len(ring) == 5 and set(ring) <= atoms and not all(mol.GetAtomWithIdx(a).GetIsAromatic() for a in ring):
+            for a in ring:
+                mol.GetAtomWithIdx(a).SetIsAromatic(True)
+            for b in bonds:
+                mol.GetBondWithIdx(b).SetIsAromatic(True)
+                mol.GetBondWithIdx(b).SetBondType(Chem.BondType.AROMATIC)
 
 
 def ref_groups(ref):
