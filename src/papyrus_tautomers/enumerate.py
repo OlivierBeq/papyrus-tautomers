@@ -481,6 +481,14 @@ def _remove_hs(mol):
     return Chem.RemoveHs(mol, sanitize=False)
 
 
+def _set_kekule(mol, own):
+    for idx, order in own[0].items():
+        mol.GetBondWithIdx(idx).SetBondType(DOUBLE if order == 2 else SINGLE)
+    for idx in own[1]:
+        mol.GetAtomWithIdx(idx).SetNumExplicitHs(1)
+    mol.UpdatePropertyCache(strict=False)
+
+
 def _perceive(mol):
     """Sanitize and Kekulize, marking ring atoms aromatic."""
     orders = None if any(b.GetIsAromatic() for b in mol.GetBonds()) else [b.GetBondType() for b in mol.GetBonds()]
@@ -501,6 +509,13 @@ def _perceive(mol):
             if atom.GetIsAromatic() and not any(b.GetIsAromatic() for b in atom.GetBonds()):
                 atom.SetIsAromatic(False)
         mol.UpdatePropertyCache(strict=False)
+    if own:
+        # Our own Kekulé form first, for rings RDKit cannot kekulize
+        _set_kekule(mol, own)
+        for bond in mol.GetBonds():
+            bond.SetIsAromatic(False)
+        for atom in mol.GetAtoms():
+            atom.SetIsAromatic(False)
     sanitize(mol)
     rekekulized = [b.GetIdx() for b in mol.GetBonds() if b.GetIsAromatic()]
     Chem.Kekulize(mol, clearAromaticFlags=True)
@@ -508,11 +523,7 @@ def _perceive(mol):
     for idx in rekekulized if orders else ():
         mol.GetBondWithIdx(idx).SetBondType(orders[idx])
     if own:
-        for idx, order in own[0].items():
-            mol.GetBondWithIdx(idx).SetBondType(DOUBLE if order == 2 else SINGLE)
-        for idx in own[1]:
-            mol.GetAtomWithIdx(idx).SetNumExplicitHs(1)
-        mol.UpdatePropertyCache(strict=False)
+        _set_kekule(mol, own)
     aromatic = aromatic_atoms(mol)
     for atom in mol.GetAtoms():
         atom.SetBoolProp("aromatic", atom.GetIdx() in aromatic)
