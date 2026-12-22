@@ -63,6 +63,28 @@ def test_carbamic_nh_counts_for_carbon_donors(carbon_donor, count):
     assert result.count == count
 
 
+def test_aromatic_input_kekulized():
+    # The S+ takes a double bond, which freezes most of the ring system
+    result, _ = tautomers("Cc1cc2nc3ccc(N(C)C)cc3[s+]c2cc1N", max_tautomers=1000000, estimate=False,
+                          sp2_acceptors=True, carbon_donor="BondedToTwoOrMoreTautomericAtoms")
+    assert result.count == 2
+
+
+@pytest.mark.parametrize("smiles,expected", [
+    ("COCCN(C(=C(C(=N1)C=C2N=C(C(C)(C)C2)C=C3N=C(C(C(N(CCOC)CCOC)=O)=C3)C=C(C4)NC(C4(C)C)=C5)C=C15)O)CCOC", 4.5),
+    ("COCCN(C(=C(C(=N1)C=C2N=C(C(C)(C)C2)C=C3NC(C(C(N(CCOC)CCOC)=O)=C3)=CC4=NC(C(C)(C)C4)=C5)C=C15)O)CCOC", 6.5),
+])
+def test_porphyrin_score_follows_kekule_form(smiles, expected):
+    mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    mol.UpdatePropertyCache(strict=False)
+    assert score(mol) == pytest.approx(expected)
+
+
+def test_charge_fix_up_skips_n_next_to_n_plus():
+    _, forms = tautomers("C[N+]1=CC=C2C3=CC=CC=C3N(N3C4=CC=CC=C4C4=CC=[N+](C)C=C34)C2=C1", **SET3)
+    assert len(forms) == 4 and "CN1C=CC2=c3ccccc3=N([n+]3c4cn(C)ccc-4c4ccccc43)C2=C1" in forms
+
+
 def test_bridged_furans_aromatic():
     smiles = "NCC1=C2OC(=C1)C(=O)NCC1=CC=C(C(=O)NCC3=CC=C(C(=O)NC2)O3)O1"
     assert score(Chem.MolFromSmiles(smiles)) == pytest.approx(34.2)
