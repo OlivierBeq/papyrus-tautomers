@@ -3,7 +3,9 @@ from rdkit import Chem
 from rdkit.Chem import rdDepictor
 
 from papyrus_tautomers import TautomerEnumerator
-from papyrus_tautomers.enumerate import mol_from_smiles
+from papyrus_tautomers.aromaticity import kekulize
+from papyrus_tautomers.enumerate import _rank_bonds, mol_from_smiles
+from papyrus_tautomers.io import written_count
 from papyrus_tautomers.score import score
 
 
@@ -83,6 +85,33 @@ def test_porphyrin_score_follows_kekule_form(smiles, expected):
 def test_charge_fix_up_skips_n_next_to_n_plus():
     _, forms = tautomers("C[N+]1=CC=C2C3=CC=CC=C3N(N3C4=CC=CC=C4C4=CC=[N+](C)C=C34)C2=C1", **SET3)
     assert len(forms) == 4 and "CN1C=CC2=c3ccccc3=N([n+]3c4cn(C)ccc-4c4ccccc43)C2=C1" in forms
+
+
+def test_pyrrole_n_takes_the_added_h():
+    mol = _rank_bonds(Chem.MolFromSmiles("n1cccc1", sanitize=False))
+    assert kekulize(mol)[1] == {0}
+
+
+def test_unkekulizable_smiles_fails():
+    assert TautomerEnumerator().enumerate(Chem.MolFromSmiles("Oc1cccc1", sanitize=False)).failed
+
+
+def test_fragment_based_skips_true_count():
+    mol = Chem.MolFromSmiles("Oc1ccccn1.Oc1ccccn1.Oc1ccccn1")
+    assert TautomerEnumerator(max_tautomers=4).enumerate(mol).failed
+    result = TautomerEnumerator(max_tautomers=4, fragment=True).enumerate(mol)
+    assert not result.failed and result.count == 8 and result.canonical() is not None
+
+
+@pytest.mark.parametrize("max_to_try,count", [(0, 6), (1, 1), (2, 2)])
+def test_max_to_try(max_to_try, count):
+    result, _ = tautomers("O=c1cc[nH]c(=O)[nH]1", max_to_try=max_to_try)
+    assert result.count == count
+
+
+def test_written_count_wraps():
+    assert written_count(5327648726751) == 1889279711
+    assert written_count(2 ** 31) == 2147483647
 
 
 def test_bridged_furans_aromatic():
