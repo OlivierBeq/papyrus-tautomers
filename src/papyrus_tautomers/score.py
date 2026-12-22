@@ -2,7 +2,7 @@
 
 from rdkit import Chem
 
-from .enumerate import _aromatic_atoms
+from .enumerate import aromatic_atoms as _aromatic_atoms
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
 WEIGHTS = {"aromatic_atom": 2, "aromatic_5": -0.1, "amide": 2, "thioamide": 1, "keto": 1, "imine": 1,
@@ -23,8 +23,13 @@ def features(mol):
     f["aromatic_atom"] = len(arom)
     f["aromatic_5"] = sum(1 for r in mol.GetRingInfo().AtomRings() if len(r) == 5 and set(r) <= arom)
     # Ring fusion bonds left single between aromatic atoms
-    rings = [set(r) for r in mol.GetRingInfo().AtomRings() if set(r) <= arom]
-    f["fused_single"] = sum(1 for b in mol.GetBonds() if b.IsInRing() and not b.GetIsAromatic()
+    info = mol.GetRingInfo()
+    rings = [set(r) for r in info.AtomRings() if set(r) <= arom]
+    # Rings RDKit leaves aliphatic, such as bridged furans, count as aromatic bonds
+    missed = {b for r, bonds in zip(info.AtomRings(), info.BondRings()) if set(r) <= arom
+              and not any(mol.GetBondWithIdx(b).GetIsAromatic() for b in bonds) for b in bonds}
+    f["fused_single"] = sum(1 for b in mol.GetBonds()
+                            if b.IsInRing() and not b.GetIsAromatic() and b.GetIdx() not in missed
                             and any({b.GetBeginAtomIdx(), b.GetEndAtomIdx()} <= r for r in rings))
     mol = Chem.Mol(mol)
     Chem.Kekulize(mol, clearAromaticFlags=True)
@@ -71,24 +76,10 @@ def features(mol):
 
 
 def aromatic_atoms(mol):
-    """Aromatic rings whose atoms' double bonds stay within aromatic rings."""
-    candidates = _aromatic_atoms(mol)
-    if not candidates:
-        return candidates
+    """Aromatic atoms of a sanitized molecule."""
     kek = Chem.Mol(mol)
     Chem.Kekulize(kek, clearAromaticFlags=True)
-    partner = {}
-    for b in kek.GetBonds():
-        if b.GetBondType() == DOUBLE:
-            partner[b.GetBeginAtomIdx()] = b.GetEndAtomIdx()
-            partner[b.GetEndAtomIdx()] = b.GetBeginAtomIdx()
-    rings = [set(r) for r in mol.GetRingInfo().AtomRings() if set(r) <= candidates]
-    while True:
-        atoms = set().union(*rings) if rings else set()
-        keep = [r for r in rings if all(a not in partner or partner[a] in atoms for a in r)]
-        if len(keep) == len(rings):
-            return atoms
-        rings = keep
+    return _aromatic_atoms(kek)
 
 
 def _doubles(atom):

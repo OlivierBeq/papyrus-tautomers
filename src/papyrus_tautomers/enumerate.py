@@ -266,7 +266,7 @@ class TautomerEnumerator:
             elif t == DONOR and atom.GetAtomicNum() == 7 and not _is_amide_n(atom):
                 tautomeric.add(i)
         acceptors = {i for i in tautomeric if types[i] == ACCEPTOR}
-        arom = None
+        arom = {a.GetIdx() for a in mol.GetAtoms() if a.GetBoolProp("aromatic")}
         if self.carbon_donor != "Never":
             for atom in mol.GetAtoms():
                 if (atom.GetAtomicNum() != 6 or atom.GetFormalCharge() or not atom.GetTotalNumHs()
@@ -275,7 +275,6 @@ class TautomerEnumerator:
                 nbrs = [n.GetIdx() for n in atom.GetNeighbors()]
                 if self.carbon_donor == "BondedToAcceptor(1_3)":
                     # C-X-acceptor with X outside aromatic rings, double bonded to it or sp2 itself
-                    arom = arom if arom is not None else _kekule_aromatic(mol)
                     ok = any(m.GetIdx() in acceptors and n.GetIdx() not in arom
                              and (types.get(n.GetIdx()) in (ACCEPTOR, HYBRID)
                                   or mol.GetBondBetweenAtoms(n.GetIdx(), m.GetIdx()).GetBondType() == DOUBLE)
@@ -510,33 +509,58 @@ def _perceive(mol):
     """Sanitize and Kekulize, marking ring atoms aromatic."""
     orders = None if any(b.GetIsAromatic() for b in mol.GetBonds()) else [b.GetBondType() for b in mol.GetBonds()]
     sanitize(mol)
-    aromatic = _aromatic_atoms(mol)
     keep = _onium_systems(mol) if orders else set()
     Chem.Kekulize(mol, clearAromaticFlags=True)
     mol.SetBoolProp("_kekule_input", orders is not None)
     # Onium ring systems keep the Kekulé form of the input
     for idx in keep:
         mol.GetBondWithIdx(idx).SetBondType(orders[idx])
+    aromatic = aromatic_atoms(mol)
     for atom in mol.GetAtoms():
         atom.SetBoolProp("aromatic", atom.GetIdx() in aromatic)
     return mol
 
 
-def _kekule_aromatic(mol):
-    """Atoms of aromatic rings whose double bonds stay within aromatic rings, as in score.aromatic_atoms."""
+def aromatic_atoms(kek):
+    """Aromatic atoms of a Kekulé form: no exocyclic double bonds, nor fused into them."""
+    rw = Chem.RWMol(kek)
+    for b in rw.GetBonds():
+        a, c = b.GetBeginAtom(), b.GetEndAtom()
+        if b.GetBondType() == DOUBLE and a.IsInRing() != c.IsInRing():
+            b.SetBondType(SINGLE)
+            for x in (a, c):
+                x.SetNoImplicit(True)
+                x.SetNumExplicitHs(x.GetTotalNumHs() + 1)
+    rw.UpdatePropertyCache(strict=False)
+    Chem.SanitizeMol(rw, Chem.SANITIZE_SYMMRINGS | Chem.SANITIZE_SETAROMATICITY, catchErrors=True)
+    candidates = {a.GetIdx() for a in rw.GetAtoms() if a.GetIsAromatic()} | _five_rings(kek)
     partner = {}
-    for b in mol.GetBonds():
+    for b in kek.GetBonds():
         if b.GetBondType() == DOUBLE:
             partner[b.GetBeginAtomIdx()] = b.GetEndAtomIdx()
             partner[b.GetEndAtomIdx()] = b.GetBeginAtomIdx()
-    rings = [set(r) for r in mol.GetRingInfo().AtomRings()
-             if all(mol.GetAtomWithIdx(a).GetBoolProp("aromatic") for a in r)]
+    rings = [set(r) for r in kek.GetRingInfo().AtomRings() if set(r) <= candidates]
     while True:
         atoms = set().union(*rings) if rings else set()
         keep = [r for r in rings if all(a not in partner or partner[a] in atoms for a in r)]
         if len(keep) == len(rings):
             return atoms
         rings = keep
+
+
+def _five_rings(kek):
+    """Furans, thiophenes and pyrroles of a Kekulé form, which RDKit misses when a macrocycle bridges them."""
+    atoms = set()
+    for ring in kek.GetRingInfo().AtomRings():
+        if len(ring) != 5:
+            continue
+        doubles = [[b for b in kek.GetAtomWithIdx(a).GetBonds() if b.GetBondType() == DOUBLE] for a in ring]
+        if any(len(d) > 1 or d and d[0].GetOtherAtomIdx(a) not in ring for a, d in zip(ring, doubles)):
+            continue
+        plain = [kek.GetAtomWithIdx(a) for a, d in zip(ring, doubles) if not d]
+        if len(plain) == 1 and plain[0].GetAtomicNum() in (7, 8, 16, 34) and not plain[0].GetFormalCharge():
+            atoms.update(ring)
+    return atoms
 
 
 def _onium_systems(mol):
@@ -646,17 +670,6 @@ def _atom_type(atom):
     return OTHER
 
 
-def _aromatic_atoms(mol):
-    """Atoms of aromatic rings without exocyclic double bonds (e.g. not coumarins or pyridones)."""
-    atoms = set()
-    for ring in mol.GetRingInfo().AtomRings():
-        if not all(mol.GetAtomWithIdx(a).GetIsAromatic() for a in ring):
-            continue
-        if any(b.GetBondType() == DOUBLE and b.GetOtherAtomIdx(a) not in ring
-               for a in ring for b in mol.GetAtomWithIdx(a).GetBonds()):
-            continue
-        atoms |= set(ring)
-    return atoms
 
 
 def _is_amide_n(atom):
