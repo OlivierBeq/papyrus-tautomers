@@ -2,94 +2,120 @@
 
 from rdkit import Chem
 
-from .enumerate import aromatic_atoms as _aromatic_atoms
+from .aromaticity import aromatic_bonds, kekule, smallest_rings
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
-WEIGHTS = {"aromatic_atom": 2, "aromatic_5": -0.1, "amide": 2, "thioamide": 1, "keto": 1, "imine": 1,
-           "imide_OO": 6, "imide_OS": 8, "imide_SS": 10, "conjugated": 0.5, "enol": -1, "enamine": -1,
-           "exocyclic": -0.5, "fused_single": -0.5}
-IMIDE = Chem.MolFromSmarts("[O,S]=C-[NX3]-C=[O,S]")
-CONJUGATED = Chem.MolFromSmarts("[C;!H2]=C-C=[C,N,O,S]")
+# In summation order
+WEIGHTS = {"arom_single_double": 2.0, "arom_single": 1.9, "amide": 2.0, "diamide": 10, "keto": 1, "enol": -1,
+           "imine": 1, "enamine": -1, "thioamide": 1, "diene": 0.5, "exocyclic": -0.5, "arom_n6_single": -0.5}
 
 
 def score(mol):
-    return sum(WEIGHTS[k] * v for k, v in features(mol).items())
+    """Score of a molecule, on its Kekulé form if it has aromatic flags."""
+    total = 0.0
+    for k, v in features(mol).items():
+        total += WEIGHTS[k] * v
+    return total
 
 
 def features(mol):
-    """Counts of the scored features of a sanitized molecule."""
+    """Counts of the scored features, over explicit bonds only."""
+    mol = kekule(mol)
+    Chem.FastFindRings(mol)
     f = dict.fromkeys(WEIGHTS, 0)
-    arom = aromatic_atoms(mol)
-    f["aromatic_atom"] = len(arom)
-    f["aromatic_5"] = sum(1 for r in mol.GetRingInfo().AtomRings() if len(r) == 5 and set(r) <= arom)
-    # Ring fusion bonds left single between aromatic atoms
-    info = mol.GetRingInfo()
-    rings = [set(r) for r in info.AtomRings() if set(r) <= arom]
-    # Rings RDKit leaves aliphatic, such as bridged furans, count as aromatic bonds
-    missed = {b for r, bonds in zip(info.AtomRings(), info.BondRings()) if set(r) <= arom
-              and not any(mol.GetBondWithIdx(b).GetIsAromatic() for b in bonds) for b in bonds}
-    f["fused_single"] = sum(1 for b in mol.GetBonds()
-                            if b.IsInRing() and not b.GetIsAromatic() and b.GetIdx() not in missed
-                            and any({b.GetBeginAtomIdx(), b.GetEndAtomIdx()} <= r for r in rings))
-    mol = Chem.Mol(mol)
-    Chem.Kekulize(mol, clearAromaticFlags=True)
-    for a in mol.GetAtoms():
-        if a.GetAtomicNum() != 6 or len(_doubles(a)) != 1:
-            continue
-        x = _doubles(a)[0].GetOtherAtom(a)
-        el = x.GetAtomicNum()
-        if el not in (7, 8, 16) or {a.GetIdx(), x.GetIdx()} <= arom:
-            continue
-        others = [n for n in a.GetNeighbors() if n.GetIdx() != x.GetIdx()]
-        nitrogens = sum(n.GetAtomicNum() == 7 for n in others)
-        if el == 8 and not _is_acid(a):
-            f["amide"] += nitrogens
-        elif el == 16 and nitrogens:
-            f["thioamide"] += 1
-        # N-acyl imines get no imine bonus
-        if el == 7 and any(n.GetIdx() != a.GetIdx() and n.GetAtomicNum() == 6 and len(_doubles(n)) == 1
-                           and _doubles(n)[0].GetOtherAtom(n).GetAtomicNum() == 8 for n in x.GetNeighbors()):
-            continue
-        if el != 16 and any(n.GetAtomicNum() == 6 and n.GetTotalNumHs() and not _doubles(n) and n.GetIdx() not in arom
-                            for n in others):
-            f["keto" if el == 8 else "imine"] += 1
-    for m in mol.GetSubstructMatches(IMIDE):
-        if not _is_acid(mol.GetAtomWithIdx(m[1])) and not _is_acid(mol.GetAtomWithIdx(m[3])):
-            f["imide_" + "".join(sorted(mol.GetAtomWithIdx(i).GetSymbol() for i in (m[0], m[4])))] += 1
-    enamines = set()
-    for b in mol.GetBonds():
-        c1, c2 = b.GetBeginAtom(), b.GetEndAtom()
-        if (b.GetBondType() != DOUBLE or c1.GetAtomicNum() != 6 or c2.GetAtomicNum() != 6
-                or {c1.GetIdx(), c2.GetIdx()} <= arom):
-            continue
-        side = [n for c in (c1, c2) for n in c.GetNeighbors() if n.GetIdx() not in (c1.GetIdx(), c2.GetIdx())]
-        f["enol"] += sum(1 for n in side if n.GetAtomicNum() == 8 and n.GetTotalNumHs())
-        enamines.update(n.GetIdx() for n in side if n.GetAtomicNum() == 7 and n.GetTotalNumHs()
-                        and not _doubles(n) and not _is_amide_n(n))
-    f["enamine"] = len(enamines)
-    # Once per atom whose double bond is conjugated with a C=C
-    f["conjugated"] = len({m[2] for m in mol.GetSubstructMatches(CONJUGATED, uniquify=False)
-                           if not {m[0], m[1]} <= arom and not {m[2], m[3]} <= arom})
-    f["exocyclic"] = sum(1 for b in mol.GetBonds() if b.GetBondType() == DOUBLE and not b.IsInRing()
+    arom = set()
+    for i in aromatic_bonds(mol):
+        b = mol.GetBondWithIdx(i)
+        arom |= {b.GetBeginAtomIdx(), b.GetEndAtomIdx()}
+    sizes = smallest_rings(mol)
+    for atom in mol.GetAtoms():
+        i, z = atom.GetIdx(), atom.GetAtomicNum()
+        types = [b.GetBondType() for b in atom.GetBonds()]
+        if i in arom and SINGLE in types:
+            f["arom_single_double" if DOUBLE in types else "arom_single"] += 1
+        if z == 7:
+            if i in arom and sizes.get(i, 0) > 5 and all(t == SINGLE for t in types):
+                f["arom_n6_single"] += 1
+            if sum(_carbonyl(n) for n in atom.GetNeighbors()) >= 2:
+                f["diamide"] += 1
+            elif is_amide_n(atom):
+                f["amide"] += 1
+            elif any(b.GetBondType() == DOUBLE and _plain_c(b.GetOtherAtom(atom), arom)
+                     and _alpha_h(b.GetOtherAtom(atom)) for b in atom.GetBonds()):
+                f["imine"] += 1
+            elif all(t == SINGLE for t in types) and _h(atom) and any(
+                    _plain_c(n, arom) and _has_cc(n) for n in atom.GetNeighbors()):
+                f["enamine"] += 1
+        elif z == 8:
+            if _h(atom) == 1 and any(_plain_c(n, arom) and _has_cc(n) for n in atom.GetNeighbors()):
+                f["enol"] += 1
+            elif types == [DOUBLE] and atom.GetNeighbors()[0].GetAtomicNum() == 6 \
+                    and _alpha_h(atom.GetNeighbors()[0]):
+                f["keto"] += 1
+        elif z == 16:
+            c = atom.GetNeighbors()[0] if types == [DOUBLE] else None
+            if c is not None and c.GetAtomicNum() == 6 and any(
+                    b.GetBondType() == SINGLE and b.GetOtherAtom(c).GetAtomicNum() == 7 for b in c.GetBonds()):
+                f["thioamide"] += 1
+        if z == 6 and i not in arom and _diene(atom, arom):
+            f["diene"] += 1
+    f["exocyclic"] = sum(1 for b in mol.GetBonds() if b.GetBondType() == DOUBLE
                          and b.GetBeginAtom().IsInRing() != b.GetEndAtom().IsInRing())
     return f
 
 
-def aromatic_atoms(mol):
-    """Aromatic atoms of a sanitized molecule."""
-    kek = Chem.Mol(mol)
-    Chem.Kekulize(kek, clearAromaticFlags=True)
-    return _aromatic_atoms(kek)
+def _h(atom):
+    """Implicit H plus explicit natural H atoms."""
+    return atom.GetTotalNumHs() + sum(1 for n in atom.GetNeighbors() if n.GetAtomicNum() == 1 and not n.GetIsotope())
 
 
-def _doubles(atom):
-    return [b for b in atom.GetBonds() if b.GetBondType() == DOUBLE]
+def _primary(atom, z):
+    """Terminal neighbours of element z, whatever the bond order."""
+    return sum(1 for n in atom.GetNeighbors() if n.GetAtomicNum() == z and (
+        n.GetDegree() == 1 or n.GetDegree() - sum(m.GetAtomicNum() == 1 and not m.GetIsotope()
+                                                  for m in n.GetNeighbors()) == 1))
 
 
-def _is_acid(c):
-    return any(n.GetAtomicNum() == 8 and n.GetTotalNumHs() and not _doubles(n) for n in c.GetNeighbors())
+def _double_to(atom, z):
+    return any(b.GetBondType() == DOUBLE and b.GetOtherAtom(atom).GetAtomicNum() == z for b in atom.GetBonds())
 
 
-def _is_amide_n(n):
-    return any(m.GetAtomicNum() == 6 and any(b.GetOtherAtom(m).GetAtomicNum() == 8 for b in _doubles(m))
-               for m in n.GetNeighbors())
+def is_amide_n(atom):
+    """N on a carbon with exactly one terminal O and a C=O."""
+    return atom.GetAtomicNum() == 7 and any(
+        n.GetAtomicNum() == 6 and _primary(n, 8) == 1 and _double_to(n, 8) for n in atom.GetNeighbors())
+
+
+def _carbonyl(c):
+    return c.GetAtomicNum() == 6 and (_primary(c, 8) == 1 or _primary(c, 16) == 1) and (
+        _double_to(c, 8) or _double_to(c, 16))
+
+
+def _plain_c(atom, arom):
+    return atom.GetAtomicNum() == 6 and atom.GetIdx() not in arom
+
+
+def _alpha_h(c):
+    """A C neighbour with H and only single bonds."""
+    return any(n.GetAtomicNum() == 6 and _h(n) and all(b.GetBondType() == SINGLE for b in n.GetBonds())
+               for n in c.GetNeighbors())
+
+
+def _has_cc(c):
+    return any(b.GetBondType() == DOUBLE and b.GetOtherAtom(c).GetAtomicNum() == 6 for b in c.GetBonds())
+
+
+def _diene(a, arom):
+    """A in X=A-B=C-Y, with X, A, B and C non-aromatic and Y on an explicit single bond."""
+    if not any(b.GetBondType() == DOUBLE and b.GetOtherAtomIdx(a.GetIdx()) not in arom for b in a.GetBonds()):
+        return False
+    for ab in a.GetBonds():
+        b = ab.GetOtherAtom(a)
+        if ab.GetBondType() != SINGLE or not _plain_c(b, arom):
+            continue
+        for bc in b.GetBonds():
+            c = bc.GetOtherAtom(b)
+            if bc.GetBondType() == DOUBLE and _plain_c(c, arom) and any(
+                    x.GetBondType() == SINGLE for x in c.GetBonds()):
+                return True
+    return False

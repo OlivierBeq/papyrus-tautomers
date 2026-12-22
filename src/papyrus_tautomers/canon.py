@@ -4,7 +4,7 @@ import sys
 
 from rdkit import Chem
 
-from .score import aromatic_atoms
+from .aromaticity import aromatic_bonds, kekule
 
 BOND = {Chem.BondType.SINGLE: "", Chem.BondType.DOUBLE: "=", Chem.BondType.TRIPLE: "#", Chem.BondType.AROMATIC: ""}
 ORGANIC = {5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I"}
@@ -21,15 +21,14 @@ def canonical_smiles(mol):
 
 def _ring_aromatic(mol):
     """Kekulé form with only the aromatic rings marked aromatic."""
-    arom = aromatic_atoms(mol)
-    rings = [set(r) for r in mol.GetRingInfo().AtomRings() if set(r) <= arom]
-    Chem.Kekulize(mol, clearAromaticFlags=True)
-    for a in mol.GetAtoms():
-        a.SetIsAromatic(a.GetIdx() in arom)
+    mol = kekule(mol)
+    bonds = aromatic_bonds(mol)
     for b in mol.GetBonds():
-        if any({b.GetBeginAtomIdx(), b.GetEndAtomIdx()} <= r for r in rings):
+        if b.GetIdx() in bonds:
             b.SetIsAromatic(True)
             b.SetBondType(Chem.BondType.AROMATIC)
+    for a in mol.GetAtoms():
+        a.SetIsAromatic(any(b.GetIsAromatic() for b in a.GetBonds()))
     return mol
 
 
