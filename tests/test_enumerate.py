@@ -97,6 +97,12 @@ def test_own_kekule_form_where_rdkit_fails():
     assert forms == ["C1=CN[N+]=C1"]
 
 
+def test_single_bond_between_aromatic_atoms_kekulized():
+    # Both rings lack their H, but the bond between them closes the Kekulé form
+    result, forms = tautomers("c1cc(nc1)-c1cccn1")
+    assert result.count == 1 and forms == ["C1=CC(=C2C=CC=N2)N=C1"]
+
+
 def test_unkekulizable_smiles_fails():
     assert TautomerEnumerator().enumerate(Chem.MolFromSmiles("Oc1cccc1", sanitize=False)).failed
 
