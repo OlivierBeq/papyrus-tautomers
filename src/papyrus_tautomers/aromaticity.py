@@ -37,7 +37,10 @@ def kekulize(mol):
 
     Returns ({bond index: order}, {atom index}, [bonds of fragments that failed]).
     """
-    arom = [b.GetIdx() for b in mol.GetBonds() if b.GetIsAromatic()]
+    # The SMILES reader also takes a single bond between aromatic atoms as aromatic
+    smiles = not mol.GetNumConformers()
+    arom = [b.GetIdx() for b in mol.GetBonds() if b.GetIsAromatic() or smiles and b.GetBondType() == SINGLE
+            and b.GetBeginAtom().GetIsAromatic() and b.GetEndAtom().GetIsAromatic()]
     if not arom:
         return {}, set(), []
     arom.sort(key=lambda i: _rank(mol.GetBondWithIdx(i)))
