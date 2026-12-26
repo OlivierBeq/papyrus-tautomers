@@ -368,6 +368,12 @@ class TautomerEnumerator:
         if out.GetNumConformers() and not out.GetConformer().Is3D():
             _stereo_from_coords(out)
         else:
+            if not out.GetNumConformers():
+                # Without coordinates E/Z cannot be recomputed, so every tautomer loses it
+                for bond in out.GetBonds():
+                    bond.SetBondDir(Chem.BondDir.NONE)
+                    if bond.GetBondType() == DOUBLE:
+                        bond.SetStereo(Chem.BondStereo.STEREONONE)
             Chem.AssignStereochemistry(out, cleanIt=True, force=True)
         return _add_isotopes(out, isotopes) if any(isotopes.values()) else out
 
@@ -407,17 +413,43 @@ def _add_isotopes(mol, isotopes):
 
 
 def _stereo_from_coords(mol):
-    """E/Z of double bonds from 2D coordinates, for SD input; 'either' bonds stay unset."""
+    """E/Z of double bonds from 2D coordinates, for SD input.
+
+    Bonds drawn 'either' or wavy stay unset once double, without affecting their neighbours.
+    """
     for bond in mol.GetBonds():
         bond.SetBondDir(Chem.BondDir.NONE)
+        bond.ClearProp("_UnknownStereo")
         if bond.GetBondType() == DOUBLE:
             bond.SetStereo(Chem.BondStereo.STEREONONE)
     Chem.DetectBondStereochemistry(mol)
     Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
     for bond in mol.GetBonds():
-        if (bond.GetBondType() == DOUBLE and bond.HasProp("_MolFileBondStereo")
-                and bond.GetIntProp("_MolFileBondStereo") == 3):
+        if bond.GetBondType() != DOUBLE:
+            continue
+        if bond.HasProp("_MolFileBondStereo") and bond.GetIntProp("_MolFileBondStereo") in (3, 4):
             bond.SetStereo(Chem.BondStereo.STEREONONE)
+        elif bond.GetStereo() == Chem.BondStereo.STEREOANY:
+            # RDKit gives up when a single bond between two double bonds needs two directions
+            _geometric_stereo(mol, bond)
+
+
+def _geometric_stereo(mol, bond):
+    """E/Z from the coordinates of the first neighbour on each end."""
+    ends = bond.GetBeginAtom(), bond.GetEndAtom()
+    first = []
+    for atom in ends:
+        bonds = sorted((b for b in atom.GetBonds() if b.GetIdx() != bond.GetIdx()), key=lambda b: b.GetIdx())
+        if not bonds or bonds[0].GetBondType() != SINGLE:
+            return
+        first.append(bonds[0].GetOtherAtomIdx(atom.GetIdx()))
+    pos = mol.GetConformer().GetAtomPosition
+    # Cis when both attachments point the same way
+    dot = (pos(first[0]) - pos(ends[0].GetIdx())).DotProduct(pos(first[1]) - pos(ends[1].GetIdx()))
+    if abs(dot) < 1e-6:
+        return
+    bond.SetStereoAtoms(*first)
+    bond.SetStereo(Chem.BondStereo.STEREOCIS if dot > 0 else Chem.BondStereo.STEREOTRANS)
 
 
 def _oxide(atom):

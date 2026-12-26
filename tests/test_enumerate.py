@@ -153,6 +153,44 @@ def test_stereo_from_coordinates():
     assert sorted(Chem.MolToSmiles(t) for t in result.tautomers) == sorted(Chem.CanonSmiles(s) for s in ref)
 
 
+def test_smiles_input_loses_ez():
+    # No coordinates to recompute E/Z from, even on bonds the tautomer left alone
+    _, forms = tautomers("C/C=C/C(=O)N[C@@H](C)/N=C(/S)NC")
+    assert forms and not any("/" in s or "\\" in s for s in forms) and all("@" in s for s in forms)
+
+
+def test_wavy_bond_stays_either_once_double():
+    # The wavy C-N gives an 'either' C=N in the imine tautomer; the C=C next to it keeps its E/Z
+    mol = Chem.MolFromSmiles("O=C/C=C/NC")
+    rdDepictor.SetPreferCoordGen(False)
+    rdDepictor.Compute2DCoords(mol)
+    lines = Chem.MolToMolBlock(mol).split("\n")
+    i = next(k for k, line in enumerate(lines) if line.split()[:3] == ["4", "5", "1"])
+    lines[i] = lines[i][:9] + "  4"
+    result = TautomerEnumerator().enumerate(Chem.MolFromMolBlock("\n".join(lines), sanitize=False))
+    assert sorted(Chem.MolToSmiles(t) for t in result.tautomers) == ["CN/C=C/C=O", "CN=C/C=C/O"]
+
+
+def test_stereo_of_diene_drawn_with_h():
+    # From a macrolide drawn with explicit H: without them RDKit cannot set the bond between the two C=C
+    atoms = [("N", -4.9367, -3.5525), ("O", -6.2183, -1.5904), ("O", -7.5478, -4.7281), ("C", -3.5077, 0.1935),
+             ("C", -6.2296, -2.7903), ("C", -7.5365, -3.5281), ("C", -8.8294, -2.7659), ("C", -3.63, -2.85),
+             ("C", -4.84, -2.06), ("C", -4.84, -0.5), ("C", -6.05, 0.39), ("C", -3.63, 1.94), ("C", -2.43, 2.73),
+             ("H", -4.946, -4.5525), ("H", -4.4874, -0.0072), ("H", -4.3842, 0.675), ("H", -3.1633, -0.7453),
+             ("H", -9.7003, -3.2575), ("H", -9.6906, -2.2577), ("H", -8.82, -1.766), ("H", -2.7584, -3.3403),
+             ("H", -5.7194, -2.5361), ("H", -5.0659, 0.2127), ("H", -4.5103, 2.4144), ("H", -1.5935, 3.278)]
+    bonds = [(5, 1, 1), (8, 1, 1), (5, 2, 2), (6, 3, 2), (4, 10, 1), (5, 6, 1), (6, 7, 1), (8, 9, 1), (9, 10, 2),
+             (10, 11, 1), (11, 12, 2), (12, 13, 1), (14, 1, 1), (4, 15, 1), (4, 16, 1), (4, 17, 1), (7, 18, 1),
+             (7, 19, 1), (7, 20, 1), (8, 21, 1), (9, 22, 1), (11, 23, 1), (12, 24, 1), (13, 25, 1)]
+    block = "\n  test  2D\n\n%3d%3d  0  0  0  0            999 V2000\n" % (len(atoms), len(bonds))
+    block += "".join("%10.4f%10.4f    0.0000 %-3s 0  0\n" % (x, y, s) for s, x, y in atoms)
+    block += "".join("%3d%3d%3d  0\n" % bond for bond in bonds) + "M  END\n"
+    mol = Chem.MolFromMolBlock(block, sanitize=False, removeHs=False)
+    result = TautomerEnumerator().enumerate(mol)
+    assert [Chem.MolToSmiles(t) for t in result.tautomers] == [
+        "C/C=C\\C(C)=C\\CNC(=O)C(C)=O", "C/C=C\\C(C)=C\\C/N=C(\\O)C(C)=O"]
+
+
 @pytest.mark.parametrize("smiles,ref", [
     ("C1(SC2=NC(C)=NN2)CS(=O)(=O)C=C1", ["Cc1nnc(SC2C=CS(=O)(=O)C2)[nH]1", "Cc1n[nH]c(SC2C=CS(=O)(=O)C2)n1",
                                          "Cc1nc(SC2C=CS(=O)(=O)C2)n[nH]1"]),
