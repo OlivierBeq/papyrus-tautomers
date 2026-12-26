@@ -22,12 +22,40 @@ def canon(smiles, stereo=True):
     return canon_pair(smiles)[0 if stereo else 1]
 
 
-def canon_pair(smiles):
+def canon_forms(smiles):
+    """Canonical SMILES with and without stereo, each as the set RDKit gives from two atom orders."""
+    pairs = {canon_pair(smiles), canon_pair(smiles, reorder=True)}
+    return frozenset(p[0] for p in pairs), frozenset(p[1] for p in pairs)
+
+
+def representatives(forms):
+    """One SMILES per structure for sets of forms, structures sharing a form being the same."""
+    parent = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = x = parent[parent[x]]
+        return x
+    for group in forms:
+        group = sorted(group, key=str)
+        find(group[0])
+        for other in group[1:]:
+            parent[find(other)] = find(group[0])
+    roots = {}
+    for x in list(parent):
+        roots.setdefault(find(x), []).append(x)
+    best = {root: min(members, key=str) for root, members in roots.items()}
+    return [best[find(min(group, key=str))] for group in forms]
+
+
+def canon_pair(smiles, reorder=False):
     """Canonical SMILES with and without stereo."""
     mol = mol_from_smiles(smiles)
     if mol is None:
         return None, None
     # RDKit aromaticity can depend on atom order: round trip until the SMILES settles
+    if reorder:
+        mol, smiles = _canonical_order(mol), None
     for _ in range(3):
         again = Chem.MolToSmiles(mol)
         if again == smiles:
@@ -40,6 +68,25 @@ def canon_pair(smiles):
     for bond in mol.GetBonds():
         bond.SetBondDir(Chem.BondDir.NONE)
     return with_stereo, Chem.MolToSmiles(mol)
+
+
+def _canonical_order(mol):
+    """Kekulé form renumbered by ranks that ignore bond orders, aromaticity perceived again; mol if it fails."""
+    try:
+        kek = Chem.RemoveHs(mol, sanitize=False)
+        Chem.Kekulize(kek, clearAromaticFlags=True)
+        graph = Chem.RWMol(kek)
+        for atom in graph.GetAtoms():
+            atom.SetNumExplicitHs(atom.GetTotalNumHs())
+            atom.SetNoImplicit(True)
+        for bond in graph.GetBonds():
+            bond.SetBondType(Chem.BondType.SINGLE)
+        ranks = Chem.CanonicalRankAtoms(graph, breakTies=True, includeChirality=False)
+        kek = Chem.RenumberAtoms(kek, sorted(range(len(ranks)), key=ranks.__getitem__))
+        Chem.SanitizeMol(kek)
+        return kek
+    except (Chem.rdchem.KekulizeException, Chem.rdchem.MolSanitizeException, RuntimeError):
+        return mol
 
 
 def _bridged_furans(mol):
@@ -117,7 +164,7 @@ def compare_canonical(mol_id, smiles, expected, enumerator=None):
     ref_smiles, ref_count = expected
     row["ref_count"] = ref_count or 1
     row["count_ok"] = row["ref_count"] == written_count(result.count)
-    ours, theirs = canon_pair(Chem.MolToSmiles(canonical))[1], canon_pair(ref_smiles)[1]
+    ours, theirs = representatives([canon_forms(Chem.MolToSmiles(canonical))[1], canon_forms(ref_smiles)[1]])
     row["canonical_ok"] = ours == theirs
     row["ok"] = row["count_ok"] and row["canonical_ok"]
     if not row["canonical_ok"]:
@@ -155,23 +202,27 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
         row["count_ok"] = row["ok"] = our_count == len(expected)
         return row
     scored = bool(expected) and expected[0][1] is not None
-    ours, our_scores = [], {}
+    ours, our_values = [], []
     for t in (result if our_count else ()):
-        pair = canon_pair(Chem.MolToSmiles(t))
-        ours.append(pair)
+        ours.append(canon_forms(Chem.MolToSmiles(t)))
         if scored:
-            # Kekulé forms of one structure can score differently
-            our_scores.setdefault(pair[1], []).append(score(t))
-    theirs = [canon_pair(s) for s, _ in expected]
-    ours_flat = [s for _, s in ours]
-    theirs_flat = [s for _, s in theirs]
-    row["count_ok"] = len(ours) == len(expected)
+            our_values.append(score(t))
+    theirs = [canon_forms(s) for s, _ in expected]
+    n = len(ours)
+    flat = representatives([f for _, f in ours + theirs])
+    stereo = representatives([s for s, _ in ours + theirs])
+    ours_flat, theirs_flat = flat[:n], flat[n:]
+    row["count_ok"] = n == len(expected)
     row["set_ok"] = sorted(ours_flat) == sorted(theirs_flat)
     row["order_ok"] = ours_flat == theirs_flat
-    row["stereo_ok"] = sorted(s for s, _ in ours) == sorted(s for s, _ in theirs)
+    row["stereo_ok"] = sorted(stereo[:n]) == sorted(stereo[n:])
     row["ok"] = row["count_ok"] and row["set_ok"]
     if scored:
-        wrong = [(s, y, our_scores[s][0]) for (_, s), (_, y) in zip(theirs, expected)
+        # Kekulé forms of one structure can score differently
+        our_scores = {}
+        for s, value in zip(ours_flat, our_values):
+            our_scores.setdefault(s, []).append(value)
+        wrong = [(s, y, our_scores[s][0]) for s, (_, y) in zip(theirs_flat, expected)
                  if s in our_scores and all(abs(o - y) > 0.01 for o in our_scores[s])]
         row["score_ok"] = not wrong
         if wrong:
