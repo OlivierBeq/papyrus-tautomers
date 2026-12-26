@@ -248,11 +248,12 @@ class TautomerEnumerator:
         types = {}
         for atom in mol.GetAtoms():
             types[atom.GetIdx()] = _atom_type(atom)
-        # Carboxylic acids, carboxylates and C=C(OH)2 are not tautomerized, unless their H is an isotope
+        # Carbons with two terminal O (acids, carboxylates, C=C(OH)2, carbonate monoesters) are not tautomerized,
+        # unless their H is an isotope
         for atom in mol.GetAtoms():
             if atom.GetAtomicNum() != 6 or not acids:
                 continue
-            oxygens = [n for n in atom.GetNeighbors() if n.GetAtomicNum() == 8]
+            oxygens = [n for n in atom.GetNeighbors() if n.GetAtomicNum() == 8 and n.GetDegree() == 1]
             if len(oxygens) == 2 and all(types[o.GetIdx()] != OTHER or o.GetFormalCharge() == -1 for o in oxygens) \
                     and not any(o.HasProp("_iso") and o.GetProp("_iso").strip("0 ") for o in oxygens):
                 for idx in [o.GetIdx() for o in oxygens] + [atom.GetIdx()]:

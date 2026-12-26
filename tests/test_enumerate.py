@@ -21,6 +21,7 @@ def tautomers(smiles, **kwargs):
     ("CC(=O)O", 1),  # carboxylic acid
     ("CC(=O)[O-]", 1),  # carboxylate
     ("OC(O)=O", 3),  # carbonic acid
+    ("CCOC(=O)O", 1),  # carbonate monoester, two terminal O as in an acid
     ("CCOC(=S)S", 2),  # xanthic acid
     ("O[N+](=O)[O-]", 2),  # nitric acid
     ("O=[N+]([O-])c1ccc(N)cc1", 1),  # no aci-nitro forms
