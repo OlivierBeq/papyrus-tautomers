@@ -6,7 +6,7 @@ from math import comb, prod
 
 import networkx as nx
 import numpy as np
-from rdkit import Chem
+from rdkit import Chem, Geometry
 
 from .aromaticity import H_ATOMS, KEKULE, aromatic_atoms, kekulize
 from .score import is_amide_n
@@ -24,6 +24,9 @@ NODE_KIND = {DONOR: 0, ACCEPTOR: 0, CHARGE_ACCEPTOR: 1, CHARGE_DONOR: 1}  # 0: m
 PROTONATED, DEPROTONATED = 1, 2
 RANK = "_bond_rank"
 UNKEKULIZABLE = "_unkekulizable"
+H_POS = "_h_pos"  # bond index and 2D position of each removed H
+BOND_NO = "_bond_no"  # bond index before H removal
+LINEAR = 0.035  # sine below which a neighbour counts as on the double bond axis
 
 
 @dataclass
@@ -435,21 +438,37 @@ def _stereo_from_coords(mol):
 
 
 def _geometric_stereo(mol, bond):
-    """E/Z from the coordinates of the first neighbour on each end."""
-    ends = bond.GetBeginAtom(), bond.GetEndAtom()
-    first = []
-    for atom in ends:
-        bonds = sorted((b for b in atom.GetBonds() if b.GetIdx() != bond.GetIdx()), key=lambda b: b.GetIdx())
-        if not bonds or bonds[0].GetBondType() != SINGLE:
-            return
-        first.append(bonds[0].GetOtherAtomIdx(atom.GetIdx()))
+    """E/Z from 2D coordinates, each end read from its first neighbour off the bond axis, removed H included."""
     pos = mol.GetConformer().GetAtomPosition
-    # Cis when both attachments point the same way
-    dot = (pos(first[0]) - pos(ends[0].GetIdx())).DotProduct(pos(first[1]) - pos(ends[1].GetIdx()))
-    if abs(dot) < 1e-6:
-        return
-    bond.SetStereoAtoms(*first)
-    bond.SetStereo(Chem.BondStereo.STEREOCIS if dot > 0 else Chem.BondStereo.STEREOTRANS)
+    ends = bond.GetBeginAtom(), bond.GetEndAtom()
+    axis = pos(ends[1].GetIdx()) - pos(ends[0].GetIdx())
+    refs, sides = [], []
+    for atom in ends:
+        others = [b for b in atom.GetBonds() if b.GetIdx() != bond.GetIdx()]
+        if not others or any(b.GetBondType() != SINGLE for b in others):
+            return
+        origin = pos(atom.GetIdx())
+        subs = [(b.GetIntProp(BOND_NO) if b.HasProp(BOND_NO) else b.GetIdx(), b.GetOtherAtomIdx(atom.GetIdx()),
+                 pos(b.GetOtherAtomIdx(atom.GetIdx())) - origin) for b in others]
+        if atom.HasProp(H_POS):
+            h = atom.GetProp(H_POS).split()
+            subs += [(int(h[i]), None, Geometry.Point3D(float(h[i + 1]) - origin.x, float(h[i + 2]) - origin.y, 0))
+                     for i in range(0, len(h), 3)]
+        subs.sort(key=lambda s: s[0])
+        heavy = next(idx for _, idx, _ in subs if idx is not None)
+        for _, idx, v in subs:
+            cross = axis.x * v.y - axis.y * v.x
+            # Nearly collinear neighbours tell nothing, as in RDKit
+            if abs(cross) > LINEAR * axis.Length() * v.Length():
+                side = cross > 0
+                break
+        else:
+            return
+        refs.append(heavy)
+        # The other substituent of an sp2 atom lies on the opposite side
+        sides.append(side if idx == heavy else not side)
+    bond.SetStereoAtoms(*refs)
+    bond.SetStereo(Chem.BondStereo.STEREOCIS if sides[0] == sides[1] else Chem.BondStereo.STEREOTRANS)
 
 
 def _oxide(atom):
@@ -509,8 +528,15 @@ def _charges_balanced(mol, types):
 
 
 def _remove_hs(mol):
+    conf = mol.GetConformer() if mol.GetNumConformers() else None
+    for bond in mol.GetBonds():
+        bond.SetIntProp(BOND_NO, bond.GetIdx())
     for atom in mol.GetAtoms():
-        atom.SetIntProp(H_ATOMS, sum(n.GetAtomicNum() == 1 for n in atom.GetNeighbors()))
+        hs = [b for b in atom.GetBonds() if b.GetOtherAtom(atom).GetAtomicNum() == 1]
+        atom.SetIntProp(H_ATOMS, len(hs))
+        if hs and conf is not None:
+            points = [(b.GetIdx(), conf.GetAtomPosition(b.GetOtherAtomIdx(atom.GetIdx()))) for b in hs]
+            atom.SetProp(H_POS, " ".join(f"{i} {p.x} {p.y}" for i, p in points))
     return Chem.RemoveHs(mol, sanitize=False)
 
 

@@ -191,6 +191,19 @@ def test_stereo_of_diene_drawn_with_h():
         "C/C=C\\C(C)=C\\CNC(=O)C(C)=O", "C/C=C\\C(C)=C\\C/N=C(\\O)C(C)=O"]
 
 
+def test_no_stereo_on_axis():
+    # The N-N bond is drawn in line with C=N, so that bond has no E/Z
+    atoms = [("C", -2.2958, 1.8083), ("N", -2.8125, 1.5083), ("N", -3.4125, 1.5083), ("C", -4.0208, 1.5083),
+             ("O", -4.3125, 2.025), ("C", -4.3125, 0.9875), ("O", -2.2958, 2.4083), ("C", -1.7708, 1.5083)]
+    bonds = [(2, 1, 1), (3, 2, 1), (4, 3, 1), (5, 4, 2), (6, 4, 1), (7, 1, 2), (8, 1, 1)]
+    block = "\n  test  2D\n\n%3d%3d  0  0  0  0            999 V2000\n" % (len(atoms), len(bonds))
+    block += "".join("%10.4f%10.4f    0.0000 %-3s 0  0\n" % (x, y, s) for s, x, y in atoms)
+    block += "".join("%3d%3d%3d  0\n" % bond for bond in bonds) + "M  END\n"
+    result = TautomerEnumerator().enumerate(Chem.MolFromMolBlock(block, sanitize=False, removeHs=False))
+    assert [Chem.MolToSmiles(t) for t in result.tautomers] == [
+        "CC(=O)NNC(C)=O", "CC(=O)NN=C(C)O", "CC(=O)N/N=C(/C)O", "CC(O)=N/N=C(/C)O"]
+
+
 @pytest.mark.parametrize("smiles,ref", [
     ("C1(SC2=NC(C)=NN2)CS(=O)(=O)C=C1", ["Cc1nnc(SC2C=CS(=O)(=O)C2)[nH]1", "Cc1n[nH]c(SC2C=CS(=O)(=O)C2)n1",
                                          "Cc1nc(SC2C=CS(=O)(=O)C2)n[nH]1"]),
