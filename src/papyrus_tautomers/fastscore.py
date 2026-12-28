@@ -6,7 +6,7 @@ import numpy as np
 from numba import njit
 from rdkit import Chem
 
-from .aromaticity import GROUPS, atoms_of, bonds_of, ring_bonds
+from .aromaticity import GROUPS, atoms_of, bonds_of, ring_bonds, rings_of
 
 # What all tautomers of a molecule share: atom and bond rows, bonds of each atom, and rings then fused ring pair
 # envelopes ("units"), in bond order. Kernels take the arrays one by one, as numba is slow to pass
@@ -43,16 +43,6 @@ def topology(mol):
     for r in rings:
         for a in {a for b in r for a in ends[b]}:
             sizes[a] = min(sizes.get(a, 99), len(r))
-    pairs, envs = [], []
-    sets = [set(r) for r in rings]
-    for i in range(len(rings)):
-        for j in range(i + 1, len(rings)):
-            if sets[i] & sets[j]:
-                pairs.append((i, j))
-                # Equal ranks in bond index order, as Python iterates a set of small ints
-                envs.append(sorted(sets[i] ^ sets[j], key=lambda b: (rank[b], b)))
-    units = list(rings) + envs
-    unit_atoms = [sorted({a for b in u for a in ends[b]}) for u in units]
     Chem.FastFindRings(mol)
     info = mol.GetRingInfo()
     n = len(atoms_)
@@ -75,10 +65,128 @@ def topology(mol):
     end = [u if zs[u] in nops else v if zs[v] in nops else -1 for u, v in ends]
     bonds = np.array([[e[0] for e in ends], [e[1] for e in ends], [info.NumBondRings(i) > 0 for i in range(len(ends))],
                       end], np.int64).reshape(4, len(ends))
+    return _units(atoms, bonds, np.array(nbr, np.int64), rings, rank, ends)
+
+
+def topology_arrays(arr):
+    """topology from the arrays of the compiled path."""
+    n = arr.atoms.shape[1]
+    rank, ends = arr.rank.tolist(), list(zip(arr.a0.tolist(), arr.a1.tolist()))
+    rings = rings_of(n, rank, ends)
+    atoms, bonds, nbr = _rows(arr.atoms, arr.a0, arr.a1, arr.rank, _IN_GROUPS)
+    for r in rings:
+        size = len(r)
+        for a in {a for b in r for a in ends[b]}:
+            if not atoms[RING_SIZE, a] or atoms[RING_SIZE, a] > size:
+                atoms[RING_SIZE, a] = size
+    return _units(atoms, bonds, nbr, rings, rank, ends)
+
+
+def _units(atoms, bonds, nbr, rings, rank, ends):
+    pairs, envs = [], []
+    sets = [set(r) for r in rings]
+    for i in range(len(rings)):
+        for j in range(i + 1, len(rings)):
+            if sets[i] & sets[j]:
+                pairs.append((i, j))
+                # Equal ranks in bond index order, as Python iterates a set of small ints
+                envs.append(sorted(sets[i] ^ sets[j], key=lambda b: (rank[b], b)))
+    units = list(rings) + envs
+    unit_atoms = [sorted({a for b in u for a in ends[b]}) for u in units]
     offsets = lambda lists: np.cumsum([0] + [len(x) for x in lists]).astype(np.int64)  # noqa: E731
     flat = lambda lists: np.array([x for y in lists for x in y], np.int64)  # noqa: E731
-    return Topology(atoms, bonds, np.array(nbr, np.int64), len(rings), offsets(units), flat(units),
-                    offsets(unit_atoms), flat(unit_atoms), np.array(pairs, np.int64).reshape(len(pairs), 2))
+    return Topology(atoms, bonds, nbr, len(rings), offsets(units), flat(units), offsets(unit_atoms), flat(unit_atoms),
+                    np.array(pairs, np.int64).reshape(len(pairs), 2))
+
+
+_IN_GROUPS = np.zeros(256, np.bool_)
+_IN_GROUPS[list(GROUPS)] = True
+
+
+@njit(cache=True)
+def _rows(at, a0, a1, rank, in_groups):
+    """Atom and bond rows of topology but ring sizes, and the bonds of each atom by rank, from atom rows Z Q H RAD."""
+    n, m = at.shape[1], a0.shape[0]
+    start = np.zeros(n + 1, np.int64)
+    for b in range(m):
+        start[a0[b] + 1] += 1
+        start[a1[b] + 1] += 1
+    for a in range(n):
+        start[a + 1] += start[a]
+    fill = start[:n].copy()
+    nbr = np.empty(2 * m, np.int64)
+    for b in range(m):
+        for u in (a0[b], a1[b]):
+            j = fill[u]
+            # By rank, ties in bond order
+            while j > start[u] and rank[nbr[j - 1]] > rank[b]:
+                nbr[j] = nbr[j - 1]
+                j -= 1
+            nbr[j] = b
+            fill[u] += 1
+    # Bonds on a cycle: all but bridges
+    ring = np.ones(m, np.bool_)
+    disc, low = np.full(n, -1, np.int64), np.zeros(n, np.int64)
+    via, pos, stack = np.full(n, -1, np.int64), np.zeros(n, np.int64), np.empty(n, np.int64)
+    clock = 0
+    for root in range(n):
+        if disc[root] >= 0:
+            continue
+        disc[root] = low[root] = clock
+        clock += 1
+        stack[0], top, pos[root] = root, 1, start[root]
+        while top:
+            a = stack[top - 1]
+            if pos[a] < start[a + 1]:
+                b = nbr[pos[a]]
+                pos[a] += 1
+                if b == via[a]:
+                    continue
+                y = a1[b] if a0[b] == a else a0[b]
+                if disc[y] < 0:
+                    disc[y] = low[y] = clock
+                    clock += 1
+                    via[y], pos[y] = b, start[y]
+                    stack[top] = y
+                    top += 1
+                elif disc[y] < low[a]:
+                    low[a] = disc[y]
+            else:
+                top -= 1
+                if top:
+                    p = stack[top - 1]
+                    if low[a] < low[p]:
+                        low[p] = low[a]
+                    if low[a] > disc[p]:
+                        ring[via[a]] = False
+    atoms = np.zeros((10, n + 1), np.int64)
+    bonds = np.zeros((4, m), np.int64)
+    for a in range(n):
+        z, q = at[0, a], at[1, a]
+        atoms[Z, a], atoms[Q, a], atoms[RAD, a], atoms[DEG, a] = z, q, at[3, a], start[a + 1] - start[a]
+        if q == 0:
+            atoms[ISO, a] = z if in_groups[z] else ISO_NONE
+        elif abs(q) >= 8 or z - q < 0 or not in_groups[z - q] or not in_groups[z]:
+            atoms[ISO, a] = ISO_NONE
+        else:
+            atoms[ISO, a] = z - q
+    atoms[START] = start
+    for b in range(m):
+        u, v = a0[b], a1[b]
+        bonds[A0, b], bonds[A1, b], bonds[BOND_RING, b] = u, v, ring[b]
+        if ring[b]:
+            atoms[IN_RING, u] = atoms[IN_RING, v] = 1
+        zu, zv = at[0, u], at[0, v]
+        bonds[NOPS_END, b] = u if zu == 7 or zu == 8 or zu == 15 or zu == 16 else \
+            v if zv == 7 or zv == 8 or zv == 15 or zv == 16 else -1
+        # Terminal O and S neighbours of each atom
+        for x, y in ((u, v), (v, u)):
+            if atoms[DEG, y] == 1:
+                if at[0, y] == 8:
+                    atoms[PRIM_O, x] += 1
+                elif at[0, y] == 16:
+                    atoms[PRIM_S, x] += 1
+    return atoms, bonds, nbr
 
 
 def _iso(z, q):
@@ -160,6 +268,108 @@ def _aromatic_bonds(at, bt, nbr, n_rings, us, ub, uas, ua, pairs, wa, wb, wu, or
 
 @njit(cache=True)
 def score_arrays(at, bt, nbr, n_rings, us, ub, uas, ua, pairs, wa, wb, wu, f, orders, h):
+    score_counts(at, bt, nbr, n_rings, us, ub, uas, ua, pairs, wa, wb, wu, f, orders, h)
+    return total(f)
+
+
+@njit(cache=True)
+def total(f):
+    """Score of the feature counts."""
+    out = 0.0
+    for k in range(12):
+        out += WEIGHTS[k] * f[k]
+    return out
+
+
+@njit(cache=True)
+def groups(at, bt, nbr, n_rings, uas, ua, zone_bonds, zone_off, site_atom, site_off):
+    """Group of each zone; zones join where their reach (two bonds, and ring systems they touch) overlaps."""
+    n, nz = at.shape[1] - 1, zone_off.shape[0] - 1
+    # Ring systems: rings joined by shared atoms
+    system = np.arange(n_rings)
+    first = np.full(n, -1, np.int64)
+    for r in range(n_rings):
+        for i in range(uas[r], uas[r + 1]):
+            a = ua[i]
+            if first[a] < 0:
+                first[a] = r
+            else:
+                x, y = _root(system, r), _root(system, first[a])
+                system[max(x, y)] = min(x, y)
+    parent = np.arange(nz)
+    owner = np.full(n, -1, np.int64)
+    dist = np.full(n, -1, np.int64)
+    queue = np.empty(n, np.int64)
+    touched = np.zeros(n_rings, np.bool_)
+    for k in range(nz):
+        dist[:] = -1
+        touched[:] = False
+        tail = 0
+        for i in range(zone_off[k], zone_off[k + 1]):
+            for a in (bt[A0, zone_bonds[i]], bt[A1, zone_bonds[i]]):
+                if dist[a] < 0:
+                    dist[a] = 0
+                    queue[tail] = a
+                    tail += 1
+        for i in range(site_off[k], site_off[k + 1]):
+            a = site_atom[i]
+            if dist[a] < 0:
+                dist[a] = 0
+                queue[tail] = a
+                tail += 1
+        for i in range(tail):
+            if first[queue[i]] >= 0:
+                touched[_root(system, first[queue[i]])] = True
+        for r in range(n_rings):
+            if touched[_root(system, r)]:
+                for i in range(uas[r], uas[r + 1]):
+                    a = ua[i]
+                    if dist[a] < 0:
+                        dist[a] = 0
+                        queue[tail] = a
+                        tail += 1
+        head = 0
+        while head < tail:
+            a = queue[head]
+            head += 1
+            if dist[a] == 2:
+                continue
+            for j in range(at[START, a], at[START, a + 1]):
+                b = nbr[j]
+                y = bt[A1, b] if bt[A0, b] == a else bt[A0, b]
+                if dist[y] < 0:
+                    dist[y] = dist[a] + 1
+                    queue[tail] = y
+                    tail += 1
+        for i in range(tail):
+            a = queue[i]
+            if owner[a] < 0:
+                owner[a] = k
+            else:
+                x, y = _root(parent, owner[a]), _root(parent, k)
+                parent[max(x, y)] = min(x, y)
+    out = np.empty(nz, np.int64)
+    label = np.full(nz, -1, np.int64)
+    g = 0
+    for k in range(nz):
+        x = _root(parent, k)
+        if label[x] < 0:
+            label[x] = g
+            g += 1
+        out[k] = label[x]
+    return out
+
+
+@njit(cache=True)
+def _root(parent, x):
+    while parent[x] != x:
+        x = parent[x]
+    return x
+
+
+@njit(cache=True)
+def score_counts(at, bt, nbr, n_rings, us, ub, uas, ua, pairs, wa, wb, wu, f, orders, h):
+    """Score feature counts into f."""
     n, m = at.shape[1] - 1, bt.shape[1]
     _terms(at, bt, nbr, wa, wb, orders, h)
     _aromatic(at, bt, nbr, n_rings, us, ub, uas, ua, pairs, wa, wb, wu, orders, h)
@@ -247,10 +457,6 @@ def score_arrays(at, bt, nbr, n_rings, us, ub, uas, ua, pairs, wa, wb, wu, f, or
     for b in range(m):
         if orders[b] == 2 and at[IN_RING, bt[A0, b]] != at[IN_RING, bt[A1, b]]:
             f[10] += 1
-    total = 0.0
-    for k in range(12):
-        total += WEIGHTS[k] * f[k]
-    return total
 
 
 @njit(cache=True)

@@ -1,305 +1,335 @@
-"""Compiled kernels for the depth-first search over one zone."""
-
-from collections import namedtuple
+"""Compiled kernel for the depth-first search over one zone."""
 
 import numpy as np
 from numba import njit, types
-from numba.typed import Dict, List
+from numba.core import cgutils
+from numba.extending import intrinsic
+from numba.typed import Dict
 
 # Atom states in the search
 FREE, DON, ACC, SP2 = 0, 1, 2, 3
+FNV, PRIME = 1469598103934665603, 1099511628211
 
-# Zone in arrays: atoms and bonds renumbered from 0, atoms in input order, bonds in output order.
-# The search state is one int8 array: atom states, then bond orders (0 open), then the donor and acceptor counts.
-ZoneArrays = namedtuple("ZoneArrays", "na nb c0 quota0 quota1 max_to_try start adj_bond adj_nbr single "
-                                      "is_node double sites charged charge_donors")
+# A zone is one int64 array: per atom the offset of its neighbours (start), then per neighbour its bond and atom,
+# then single-only bonds, node atoms, input double bonds, sites and charged atoms. Atoms are renumbered from 0 in
+# input order and bonds in output order. A search state is one int8 row: atom states, bond orders (0 open), then the
+# donor and acceptor counts.
 
 
 def zone_arrays(zone, types_, max_to_try=0):
-    """A zone of the enumerator as arrays for the kernels."""
+    """A zone of the enumerator as the arguments of search."""
     atoms = sorted(zone.atoms)
     local = {a: i for i, a in enumerate(atoms)}
     bonds = list(zone.bonds)
     bond_local = {b: i for i, b in enumerate(bonds)}
     start, adj_bond, adj_nbr = [0], [], []
+    rank = zone.rank
     for a in atoms:
-        for b, n in sorted(zone.adj[a], key=lambda bn: zone.rank[bn[0]]):
+        for b, n in sorted(zone.adj[a], key=lambda bn: rank[bn[0]]):
             adj_bond.append(bond_local[b])
             adj_nbr.append(local[n])
         start.append(len(adj_bond))
-    sites = [local[a] for a in zone.nodes]
-    donors = sum(types_[a] in (1, 4) for a in zone.nodes)
     kind = zone.kind
+    sites = [local[a] for a in zone.nodes]
+    charged = [local[a] for a in zone.nodes if kind[a]]
+    donors = sum(types_[a] in (1, 4) for a in zone.nodes)
     single = [bool(kind.get(u) and kind.get(v)) for u, v in (zone.bonds[b] for b in bonds)]
-    na, nb = len(atoms), len(bonds)
-    return ZoneArrays(
-        na, nb, na + nb, donors, len(sites) - donors, max_to_try,
-        np.array(start, np.int64), np.array(adj_bond, np.int64), np.array(adj_nbr, np.int64),
-        np.array(single, np.bool_), np.array([a in kind for a in atoms], np.bool_),
-        np.array([b in zone.double for b in bonds], np.bool_), np.array(sites, np.int64),
-        np.array([local[a] for a in zone.nodes if kind[a]], np.int64), sum(types_[a] == 4 for a in zone.nodes))
+    data = (start + adj_bond + adj_nbr + single + [a in kind for a in atoms] + [b in zone.double for b in bonds]
+            + sites + charged)
+    return (np.array(data, np.int64), len(atoms), len(bonds), len(sites), len(charged), donors, len(sites) - donors,
+            max_to_try, sum(types_[a] == 4 for a in zone.nodes))
 
 
-def search(z):
+def search(zd, na, nb, ns, nc, quota0, quota1, max_to_try, charge_donors):
     """Site states (1 protonated, 2 not) and zone bond orders of each tautomer, in search order."""
-    return _run(z, np.zeros(z.na + z.nb + 2, np.int8))
+    return _run(zd, na, nb, ns, nc, quota0, quota1, max_to_try, charge_donors)
+
+
+@intrinsic
+def _row_copy(typingctx, m, src, dst):
+    """Copy row src of a C-contiguous 2D int8 array onto row dst."""
+    def codegen(context, builder, sig, args):
+        a = context.make_array(sig.args[0])(context, builder, args[0])
+        width = builder.extract_value(a.shape, 1)
+        p = builder.gep(a.data, [builder.mul(args[2], width)])
+        q = builder.gep(a.data, [builder.mul(args[1], width)])
+        cgutils.raw_memcpy(builder, p, q, width, 1)
+        return context.get_dummy_value()
+    return types.void(m, src, dst), codegen
 
 
 @njit(cache=True)
-def _run(z, st):
-    ctx = np.zeros(1, np.int64)
-    seen = Dict.empty(types.int64, types.int64)
-    keys = List.empty_list(types.int8[::1])
-    out_keys = List.empty_list(types.int8[::1])
-    out_bonds = List.empty_list(types.int8[::1])
-    _descend(st, z, ctx, seen, keys, out_keys, out_bonds)
-    k = np.empty((len(out_keys), z.sites.shape[0]), np.int8)
-    b = np.empty((len(out_keys), z.nb), np.int8)
-    for i in range(len(out_keys)):
-        k[i] = out_keys[i]
-        b[i] = out_bonds[i]
-    return k, b
+def search_zones(data, meta, max_to_try):
+    """search over every zone of the compiled path, as flat site states and bond orders with their offsets."""
+    nz = meta.shape[0]
+    keys, bonds = [], []
+    count = np.empty(nz, np.int64)
+    key_off, bond_off = np.zeros(nz + 1, np.int64), np.zeros(nz + 1, np.int64)
+    for k in range(nz):
+        off, na, nb, ns, donors = meta[k, 0], meta[k, 1], meta[k, 2], meta[k, 3], meta[k, 4]
+        end = meta[k + 1, 0] if k + 1 < nz else data.shape[0]
+        kk, bb = _run(data[off:end], na, nb, ns, 0, donors, ns - donors, max_to_try, 0)
+        keys.append(kk)
+        bonds.append(bb)
+        count[k] = kk.shape[0]
+        key_off[k + 1] = key_off[k] + kk.size
+        bond_off[k + 1] = bond_off[k] + bb.size
+    flat_k, flat_b = np.empty(key_off[nz], np.int64), np.empty(bond_off[nz], np.int64)
+    for k in range(nz):
+        flat_k[key_off[k]:key_off[k + 1]] = keys[k].ravel()
+        flat_b[bond_off[k]:bond_off[k + 1]] = bonds[k].ravel()
+    return flat_k, key_off, flat_b, bond_off, count
 
 
 @njit(cache=True)
-def _set(st, off, b, order):
-    cur = st[off + b]
-    if cur == order:
-        return True
-    if cur:
-        return False
-    st[off + b] = order
-    return True
-
-
-@njit(cache=True)
-def _has_double(st, z, a):
-    for j in range(z.start[a], z.start[a + 1]):
-        if st[z.na + z.adj_bond[j]] == 2:
-            return True
-    return False
-
-
-@njit(cache=True)
-def _double(st, z, b):
-    return not z.single[b] and _set(st, z.na, b, 2)
-
-
-@njit(cache=True)
-def _donor(st, z, a):
-    if st[a] == DON:
-        return True
-    if st[a] != FREE or st[z.c0] == z.quota0:
-        return False
-    for j in range(z.start[a], z.start[a + 1]):
-        if not _set(st, z.na, z.adj_bond[j], 1):
-            return False
-    st[a] = DON
-    st[z.c0] += 1
-    return True
-
-
-@njit(cache=True)
-def _acceptor(st, z, a, k):
-    if st[a] == ACC:
-        return k >= 0 and st[z.na + z.adj_bond[z.start[a] + k]] == 2
-    if st[a] != FREE or st[z.c0 + 1] == z.quota1:
-        return False
-    if k >= 0:
-        for j in range(z.start[a], z.start[a + 1]):
-            b = z.adj_bond[j]
-            if j - z.start[a] == k:
-                n = z.adj_nbr[j]
-                for i in range(z.start[n], z.start[n + 1]):
-                    c = z.adj_bond[i]
-                    if c != b and st[z.na + c] == 2:
-                        return False
-                if not _double(st, z, b):
-                    return False
-            elif not _set(st, z.na, b, 1):
-                return False
-    st[a] = ACC
-    st[z.c0 + 1] += 1
-    return True
-
-
-@njit(cache=True)
-def _stopped(z, ctx):
-    return 0 < z.max_to_try <= ctx[0]
-
-
-@njit(cache=True)
-def _spread(st, z, a, ctx):
+def _spread(s, zd, na, nb, q0, q1, a, stk):
     """Assign the neighbours of a that the bonds now force, depth first."""
-    if _stopped(z, ctx):
-        return False
-    # Explicit stack in place of recursion: atom and its next neighbour
-    stack_a = np.empty(z.na + 1, np.int64)
-    stack_j = np.empty(z.na + 1, np.int64)
-    stack_a[0], stack_j[0], top = a, z.start[a], 1
+    ab, an, sg, nd = na + 1, na + 1 + 2 * nb, na + 1 + 4 * nb, na + 1 + 5 * nb
+    c0 = na + nb
+    stk[0, 0], stk[1, 0], top = a, zd[a], 1
     while top:
-        a, j = stack_a[top - 1], stack_j[top - 1]
-        if j == z.start[a + 1]:
+        a, j = stk[0, top - 1], stk[1, top - 1]
+        if j == zd[a + 1]:
             top -= 1
             continue
-        stack_j[top - 1] = j + 1
-        x = z.adj_nbr[j]
-        if st[x] != FREE:
+        stk[1, top - 1] = j + 1
+        x = zd[an + j]
+        if s[x] != FREE:
             continue
         double, n_open, ob, on = 0, 0, -1, -1
-        for i in range(z.start[x], z.start[x + 1]):
-            o = st[z.na + z.adj_bond[i]]
+        for i in range(zd[x], zd[x + 1]):
+            o = s[na + zd[ab + i]]
             if o == 2:
                 double += 1
             elif o == 0:
                 n_open += 1
                 if ob < 0:
-                    ob, on = z.adj_bond[i], z.adj_nbr[i]
-        if not z.is_node[x]:
-            if z.start[x] == z.start[x + 1]:
+                    ob, on = zd[ab + i], zd[an + i]
+        if not zd[nd + x]:
+            if zd[x] == zd[x + 1]:
                 return False
             if n_open == 1 and not double:
-                if _has_double(st, z, on) or not _double(st, z, ob):
-                    return False
-            elif n_open and double == 1 or n_open == 1:
-                for i in range(z.start[x], z.start[x + 1]):
-                    b = z.adj_bond[i]
-                    if st[z.na + b] == 0 and not _set(st, z.na, b, 1):
+                for i in range(zd[on], zd[on + 1]):
+                    if s[na + zd[ab + i]] == 2:
                         return False
+                if zd[sg + ob] or s[na + ob] == 1:
+                    return False
+                s[na + ob] = 2
+            elif n_open and double == 1 or n_open == 1:
+                for i in range(zd[x], zd[x + 1]):
+                    if s[na + zd[ab + i]] == 0:
+                        s[na + zd[ab + i]] = 1
             elif not n_open:
                 if double != 1:
                     return False
-                st[x] = SP2
+                s[x] = SP2
                 continue
             else:
                 continue
-            st[x] = SP2
+            s[x] = SP2
         elif not n_open and not double:
-            if not _donor(st, z, x):
+            # All bonds single already
+            if s[c0] == q0:
                 return False
-        elif not n_open and double == 1:
-            if not _acceptor(st, z, x, -1):
+            s[x] = DON
+            s[c0] += 1
+        elif not n_open and double == 1 or n_open == 1 and double == 1:
+            if s[c0 + 1] == q1:
                 return False
-        elif n_open == 1 and double == 1:
-            if not (_set(st, z.na, ob, 1) and _acceptor(st, z, x, -1)):
-                return False
+            if n_open:
+                s[na + ob] = 1
+            s[x] = ACC
+            s[c0 + 1] += 1
         else:
             continue
-        stack_a[top], stack_j[top] = x, z.start[x]
+        stk[0, top], stk[1, top] = x, zd[x]
         top += 1
     return True
 
 
 @njit(cache=True)
-def _first_free(st, z):
-    for i in range(z.na):
-        if st[i] == FREE:
-            return i
-    return -1
+def _place(s, zd, na, nb, q0, q1, a, k):
+    """Protonate site a (k < 0) or deprotonate it over its k-th bond."""
+    ab, an, sg = na + 1, na + 1 + 2 * nb, na + 1 + 4 * nb
+    c0 = na + nb
+    if k < 0:
+        if s[a] == DON:
+            return True
+        if s[a] != FREE or s[c0] == q0:
+            return False
+        for j in range(zd[a], zd[a + 1]):
+            if s[na + zd[ab + j]] == 2:
+                return False
+            s[na + zd[ab + j]] = 1
+        s[a] = DON
+        s[c0] += 1
+        return True
+    if s[a] == ACC:
+        return s[na + zd[ab + zd[a] + k]] == 2
+    if s[a] != FREE or s[c0 + 1] == q1:
+        return False
+    for j in range(zd[a], zd[a + 1]):
+        b = zd[ab + j]
+        if j - zd[a] == k:
+            n = zd[an + j]
+            for i in range(zd[n], zd[n + 1]):
+                if zd[ab + i] != b and s[na + zd[ab + i]] == 2:
+                    return False
+            if zd[sg + b] or s[na + b] == 1:
+                return False
+            s[na + b] = 2
+        elif s[na + b] == 2:
+            return False
+        else:
+            s[na + b] = 1
+    s[a] = ACC
+    s[c0 + 1] += 1
+    return True
 
 
 @njit(cache=True)
-def _kekule(st, z, ctx):
-    """First Kekulé form for the sp2 atoms left, lowest atom first, bonds in list order; empty if none."""
-    a = _first_free(st, z)
+def _kekule(c, zd, na, nb, q0, q1, K, stk, stopped):
+    """Row of K with the first Kekulé form for the sp2 atoms left, lowest atom first, bonds in list order.
+
+    -2 when nothing is left to assign, -1 when there is no such form.
+    """
+    ab, an, sg = na + 1, na + 1 + 2 * nb, na + 1 + 4 * nb
+    a = -1
+    for i in range(na):
+        if c[i] == FREE:
+            a = i
+            break
     if a < 0:
-        return st
-    # Explicit stack in place of recursion: state, its first free atom and the next bond to make double
-    states = List()
-    states.append(st)
-    atoms, ks = [a], [0]
-    while len(atoms):
-        s, a, k = states[-1], atoms[-1], ks[-1]
-        if k == z.start[a + 1] - z.start[a]:
-            states.pop()
-            atoms.pop()
-            ks.pop()
+        return -2
+    K[0] = c
+    stk[2, 0], stk[3, 0], top = a, 0, 0
+    while top >= 0:
+        a, k = stk[2, top], stk[3, top]
+        if k == zd[a + 1] - zd[a]:
+            top -= 1
             continue
-        ks[-1] = k + 1
-        child = s.copy()
-        if _has_double(child, z, z.adj_nbr[z.start[a] + k]):
-            continue
+        stk[3, top] = k + 1
+        child = K[top + 1]
+        _row_copy(K, top, top + 1)
+        n = zd[an + zd[a] + k]
         ok = True
-        for j in range(z.start[a], z.start[a + 1]):
-            b = z.adj_bond[j]
-            if not (_double(child, z, b) if j - z.start[a] == k else _set(child, z.na, b, 1)):
+        for i in range(zd[n], zd[n + 1]):
+            if child[na + zd[ab + i]] == 2:
                 ok = False
                 break
         if not ok:
             continue
-        child[a] = SP2
-        if _spread(child, z, a, ctx):
-            nxt = _first_free(child, z)
-            if nxt < 0:
-                return child
-            states.append(child)
-            atoms.append(nxt)
-            ks.append(0)
-    return st[:0]
-
-
-@njit(cache=True)
-def _leaf(st, z, ctx, seen, keys, out_keys, out_bonds):
-    ctx[0] += 1
-    ns = z.sites.shape[0]
-    key = np.empty(ns, np.int8)
-    h = np.int64(1469598103934665603)
-    for i in range(ns):
-        key[i] = 1 if st[z.sites[i]] == DON else 2
-        h = (h ^ key[i]) * np.int64(1099511628211)
-    # Exact keys behind the hash; a pattern counts as seen even if its bonds then fail
-    while h in seen:
-        if np.array_equal(keys[seen[h]], key):
-            return
-        h += 1
-    seen[h] = len(keys)
-    keys.append(key)
-    done = _kekule(st, z, ctx)
-    if not done.shape[0]:
-        return
-    bonds = np.empty(z.nb, np.int8)
-    for b in range(z.nb):
-        o = done[z.na + b]
-        bonds[b] = o if o else (2 if z.double[b] else 1)
-    if z.charged.shape[0]:
-        n = 0
-        for a in z.charged:
-            for j in range(z.start[a], z.start[a + 1]):
-                if bonds[z.adj_bond[j]] == 2:
-                    n += 1
+        for j in range(zd[a], zd[a + 1]):
+            b = zd[ab + j]
+            if j - zd[a] == k:
+                if zd[sg + b] or child[na + b] == 1:
+                    ok = False
                     break
-        if n != z.charge_donors:
-            return
-    out_keys.append(key)
-    out_bonds.append(bonds)
+                child[na + b] = 2
+            elif child[na + b] == 2:
+                ok = False
+                break
+            else:
+                child[na + b] = 1
+        if not ok:
+            continue
+        child[a] = SP2
+        if not stopped and _spread(child, zd, na, nb, q0, q1, a, stk):
+            nxt = -1
+            for i in range(na):
+                if child[i] == FREE:
+                    nxt = i
+                    break
+            if nxt < 0:
+                return top + 1
+            top += 1
+            stk[2, top], stk[3, top] = nxt, 0
+    return -1
 
 
 @njit(cache=True)
-def _descend(st, z, ctx, seen, keys, out_keys, out_bonds):
-    """Each site protonated first, then deprotonated over each of its bonds; leaves in depth-first order."""
-    ns = z.sites.shape[0]
-    if ns == 0:
-        _leaf(st, z, ctx, seen, keys, out_keys, out_bonds)
-        return
-    # Explicit stack in place of recursion: state at each depth and the next choice there (-1 protonated)
-    states = List()
-    states.append(st)
-    ks = [-1]
-    while len(ks):
-        depth = len(ks) - 1
-        s, k, site = states[-1], ks[-1], z.sites[depth]
-        if k == z.start[site + 1] - z.start[site]:
-            states.pop()
-            ks.pop()
+def _run(zd, na, nb, ns, nc, q0, q1, max_to_try, charge_donors):
+    w = na + nb + 2
+    ab, si = na + 1, na + 1 + 5 * nb + na + nb
+    dbl = si - nb
+    S = np.zeros((ns + 1, w), np.int8)
+    K = np.empty((na + 2, w), np.int8)
+    stk = np.empty((4, na + 2), np.int64)
+    ks = np.empty(ns + 1, np.int64)
+    key = np.empty(ns, np.int8)
+    seen = Dict.empty(types.int64, types.int64)
+    cap = 16
+    all_keys = np.empty((cap, ns), np.int8)
+    out_k = np.empty((cap, ns), np.int8)
+    out_b = np.empty((cap, nb), np.int8)
+    n_keys, n_out, leaves = 0, 0, 0
+    depth, ks[0] = 0, -1
+    leaf = ns == 0
+    while True:
+        if leaf:
+            leaf = False
+            c = S[depth + 1] if ns else S[0]
+            leaves += 1
+            h = np.int64(FNV)
+            for i in range(ns):
+                key[i] = 1 if c[zd[si + i]] == DON else 2
+                h = (h ^ key[i]) * np.int64(PRIME)
+            # Exact keys behind the hash; a pattern counts as seen even if its bonds then fail
+            found = False
+            while h in seen:
+                if (all_keys[seen[h]] == key).all():
+                    found = True
+                    break
+                h += 1
+            if not found:
+                seen[h] = n_keys
+                if n_keys == all_keys.shape[0]:
+                    grown = np.empty((2 * n_keys, ns), np.int8)
+                    grown[:n_keys] = all_keys
+                    all_keys = grown
+                all_keys[n_keys] = key
+                n_keys += 1
+                r = _kekule(c, zd, na, nb, q0, q1, K, stk, 0 < max_to_try <= leaves)
+                if r != -1:
+                    done = c if r == -2 else K[r]
+                    if n_out == out_k.shape[0]:
+                        gk = np.empty((2 * n_out, ns), np.int8)
+                        gb = np.empty((2 * n_out, nb), np.int8)
+                        gk[:n_out] = out_k
+                        gb[:n_out] = out_b
+                        out_k, out_b = gk, gb
+                    for b in range(nb):
+                        o = done[na + b]
+                        out_b[n_out, b] = o if o else (2 if zd[dbl + b] else 1)
+                    ok = True
+                    if nc:
+                        n = 0
+                        for i in range(nc):
+                            a = zd[si + ns + i]
+                            for j in range(zd[a], zd[a + 1]):
+                                if out_b[n_out, zd[ab + j]] == 2:
+                                    n += 1
+                                    break
+                        ok = n == charge_donors
+                    if ok:
+                        out_k[n_out] = key
+                        n_out += 1
+        if not ns or depth < 0:
+            break
+        site, k = zd[si + depth], ks[depth]
+        if k == zd[site + 1] - zd[site]:
+            depth -= 1
             continue
-        if _stopped(z, ctx):
-            return
-        ks[-1] = k + 1
-        child = s.copy()
-        ok = _donor(child, z, site) if k < 0 else _acceptor(child, z, site, k)
-        if ok and _spread(child, z, site, ctx):
+        if 0 < max_to_try <= leaves:
+            break
+        ks[depth] = k + 1
+        child = S[depth + 1]
+        _row_copy(S, depth, depth + 1)
+        if _place(child, zd, na, nb, q0, q1, site, k) and not 0 < max_to_try <= leaves \
+                and _spread(child, zd, na, nb, q0, q1, site, stk):
             if depth + 1 == ns:
-                _leaf(child, z, ctx, seen, keys, out_keys, out_bonds)
+                leaf = True
             else:
-                states.append(child)
-                ks.append(-1)
+                depth += 1
+                ks[depth] = -1
+    return out_k[:n_out].copy(), out_b[:n_out].copy()

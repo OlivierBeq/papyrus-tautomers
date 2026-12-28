@@ -1,5 +1,6 @@
 """Tautomer enumeration after Sayle & Delany (EuroMUG99)."""
 
+from collections import namedtuple
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import product
@@ -9,10 +10,11 @@ import networkx as nx
 import numpy as np
 from rdkit import Chem, Geometry
 
+from . import fastprep, fastsmiles
 from .aromaticity import H_ATOMS, KEKULE, aromatic_atoms, atoms_of, bonds_of, kekulize
-from .fastscore import PLAIN_BONDS, aromatic_atoms as fast_aromatic_atoms, topology
+from .fastscore import PLAIN_BONDS, aromatic_atoms as fast_aromatic_atoms, topology, topology_arrays
 from .score import is_amide_n
-from .search import search, zone_arrays
+from .search import search, search_zones, zone_arrays
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
 CHALCOGENS = {8, 16, 34, 52}
@@ -27,6 +29,7 @@ NODE_KIND = {DONOR: 0, ACCEPTOR: 0, CHARGE_ACCEPTOR: 1, CHARGE_DONOR: 1}  # 0: m
 PROTONATED, DEPROTONATED = 1, 2
 RANK = "_bond_rank"
 UNKEKULIZABLE = "_unkekulizable"
+N_OXO = Chem.MolFromSmarts("[#7+0]=[#8]")
 H_POS = "_h_pos"  # bond index and 2D position of each removed H
 BOND_NO = "_bond_no"  # bond index before H removal
 LINEAR = 0.035  # sine below which a neighbour counts as on the double bond axis
@@ -41,15 +44,62 @@ class TautomerResult:
     charge: bool = False  # charges move between tautomers
     fragment: bool = False  # canonical tautomer picked fragment by fragment
     generate: object = field(default=None, repr=False)
-    solutions: list = field(default_factory=list, repr=False)  # per zone
     build: object = field(default=None, repr=False)  # tautomer from one solution per zone
-    mol: object = field(default=None, repr=False)
-    zone_atoms: list = field(default_factory=list, repr=False)
     smiles: bool = False  # yield SMILES instead of molecules
     scores: bool = False  # yield (tautomer, score) pairs
-    zones: list = field(default_factory=list, repr=False)
-    types: dict = field(default_factory=dict, repr=False)
-    topology: object = field(default=None, repr=False)
+    arrays: object = field(default=None, repr=False)  # what the compiled path read, zones and types unpacked lazily
+
+    def __post_init__(self):
+        self._zones = self._types = self._mol = self.prepare = None
+        self._solutions = []
+
+    @property
+    def solutions(self):
+        """Solutions of each zone."""
+        if not self._solutions and self.arrays is not None:
+            self._solutions = self.arrays.solutions()
+        return self._solutions
+
+    @solutions.setter
+    def solutions(self, value):
+        self._solutions = value
+
+    @property
+    def mol(self):
+        """The prepared molecule, made on first use when the compiled path read the input directly."""
+        if self._mol is None and self.prepare is not None:
+            self._mol = self.prepare()
+        return self._mol
+
+    @mol.setter
+    def mol(self, value):
+        self._mol = value
+
+    def _unpack(self):
+        if self._zones is None:
+            self._types, self._zones = self.arrays.unpack() if self.arrays is not None else ({}, [])
+
+    @property
+    def zones(self):
+        self._unpack()
+        return self._zones
+
+    @zones.setter
+    def zones(self, value):
+        self._zones = value
+
+    @property
+    def types(self):
+        self._unpack()
+        return self._types
+
+    @types.setter
+    def types(self, value):
+        self._types = value
+
+    @property
+    def zone_atoms(self):
+        return [z.atoms for z in self.zones]
 
     def __iter__(self):
         if self.failed:
@@ -60,29 +110,42 @@ class TautomerResult:
 
     def _fast(self):
         """SMILES and scores written from the zone solutions, falling back to built molecules where needed."""
-        from . import fastsmiles
         from .score import score
-        if self.count < 2 or not self.zones:
+        if self.count < 2 or self.arrays is None and not self.solutions:
             for mol in self.generate():
                 out = Chem.MolToSmiles(mol) if self.smiles else mol
                 yield (out, score(mol)) if self.scores else out
             return
-        sols = fastsmiles.solutions(self.zones, self.solutions)
-        plain = fastsmiles.scorable(self.mol, self.zones)
-        writable = self.smiles and fastsmiles.supported(self.mol, plain)
+        f = self.arrays
+        if f is not None:
+            sols = f.flat
+            plain = not f.pentavalent
+            writable = self.smiles and plain and f.supported(lambda: self.mol)
+        else:
+            sols = fastsmiles.solutions([min(z.atoms) for z in self.zones], self.solutions)
+            plain = fastsmiles.scorable(self.mol, self.zones)
+            writable = self.smiles and fastsmiles.supported(self.mol, plain)
         scorable = self.scores and plain
         if writable or scorable:
-            p = fastsmiles.plan(self.mol, self.zones, self.types)
-            topo = (self.topology or topology(self.mol)) if scorable else fastsmiles.no_topology()
+            p = fastsmiles.plan_arrays(f.arr, f.zones, f.types) if f is not None else \
+                fastsmiles.plan(self.mol, self.zones, self.types)
+            topo = (topology_arrays(f.arr) if f is not None else topology(self.mol)) if scorable else \
+                fastsmiles.no_topology()
+            if writable and (scorable or not self.scores):
+                lo = 0
+                for smiles, values in fastsmiles.chunks(p, sols, topo, self.count, writable, scorable):
+                    if None in smiles:
+                        smiles = [s if s is not None else Chem.MolToSmiles(
+                            self.build(fastsmiles.combo(sols, self.solutions, lo + i))) for i, s in enumerate(smiles)]
+                    lo += len(smiles)
+                    if self.scores:
+                        yield from zip(smiles, values)
+                    else:
+                        yield from smiles
+                return
             fast = fastsmiles.generate(p, sols, topo, self.count, writable, scorable)
         else:
             fast = iter(lambda: (None, None), 0)
-        if writable and (scorable or not self.scores):
-            for i, (smiles, value) in enumerate(fast):
-                if smiles is None:
-                    smiles = Chem.MolToSmiles(self.build(fastsmiles.combo(sols, self.solutions, i)))
-                yield (smiles, value) if self.scores else smiles
-            return
         mols = None if writable else self.generate()
         for i, (smiles, value) in enumerate(fast):
             mol = next(mols) if mols is not None else None
@@ -236,9 +299,21 @@ class TautomerEnumerator:
         self.isotopes = isotopes
 
     def enumerate(self, mol):
-        mol, topo = self._prepare(_rank_bonds(mol))
+        if self.carbon_donor == "Never" and not self.charges:
+            read = fastprep.read(mol)
+            if read is not None:
+                arr, binary = read
+                return self._enumerate_arrays(lambda: self._prepare(_rank_bonds(Chem.Mol(binary))).mol, arr, False,
+                                              True)
+        prep = self._prepare(_rank_bonds(mol))
+        mol = prep.mol
         if mol.HasProp(UNKEKULIZABLE):
             return TautomerResult(failed=True)
+        arr = None
+        if self.carbon_donor == "Never" and not self.charges and not prep.isotopes:
+            arr = fastprep.extract(mol, prep.atoms, prep.bonds)
+        if arr is not None:
+            return self._enumerate_arrays(lambda: mol, arr, prep.pentavalent, False)
         types = self._atom_types(mol)
         if self.charges:
             if not _charges_balanced(mol, types):
@@ -265,20 +340,45 @@ class TautomerEnumerator:
         result.generate = lambda: (self._build(mol, types, zones, c) for c in _ordered(zones, solutions))
         result.solutions = solutions
         result.build = lambda combo: self._build(mol, types, zones, combo)
-        result.mol, result.zone_atoms = mol, [z.atoms for z in zones]
-        result.zones, result.types, result.smiles, result.scores = zones, types, self.smiles, self.scores
-        result.topology = topo
+        result.mol, result.zones, result.types, result.smiles, result.scores = mol, zones, types, self.smiles, self.scores
+        return result
+
+    def _enumerate_arrays(self, prepare, arr, pentavalent, valid):
+        """enumerate for molecules the compiled kernels type and split into zones; prepare gives the molecule."""
+        types, fz = fastprep.types_and_zones(arr, self.amides, self.sp2_acceptors)
+        meta = fz.meta.tolist()
+        estimates = [comb(z[fastprep.NS], z[fastprep.DONORS]) for z in meta]
+        result = TautomerResult(estimate=prod(estimates), fragment=self.fragment and len(meta) > 1)
+        if (self.max_tautomers or 0) > 0 and self.estimate and (
+                not result.fragment and result.estimate > self.max_tautomers
+                or any(e > self.max_tautomers for e in estimates)):
+            result.failed = True
+            return result
+        keys, key_off, bonds, bond_off, counts = search_zones(fz.data, fz.meta, self.max_to_try)
+        result.count = prod(counts.tolist())
+        if (self.max_tautomers or 0) > 0 and result.count > self.max_tautomers and not self.fragment:
+            result.failed = True
+            return result
+        result.arrays = _Arrays(arr, types, fz, pentavalent, valid)
+        lows = [z[fastprep.LOW] for z in meta]
+        result.arrays.flat = fastsmiles.Solutions(keys, key_off, bonds, bond_off, counts, np.array(
+            sorted(range(len(lows)), key=lambda i: -lows[i]), np.int64))
+        result.generate = lambda: (self._build(result.mol, result.types, result.zones, c)
+                                   for c in _ordered(result.zones, result.solutions))
+        result.build = lambda combo: self._build(result.mol, result.types, result.zones, combo)
+        result.prepare, result.smiles, result.scores = prepare, self.smiles, self.scores
         return result
 
     def _prepare(self, mol):
-        mol = Chem.Mol(mol)
+        isotopes = False
         if self.isotopes and any(a.GetAtomicNum() == 1 and a.GetIsotope() for a in atoms_of(mol)):
+            isotopes = True
             # Isotopic H move only from donors
             plain = Chem.Mol(mol)
             for atom in atoms_of(plain):
                 if atom.GetAtomicNum() == 1:
                     atom.SetIsotope(0)
-            plain = _perceive(_remove_hs(plain))[0]
+            plain = _perceive(_remove_hs(plain))
             heavy = [a.GetIdx() for a in atoms_of(mol) if a.GetAtomicNum() != 1]
             donors = set(heavy)
             if len(heavy) == plain.GetNumAtoms():
@@ -292,17 +392,19 @@ class TautomerEnumerator:
                         n.SetProp("_iso", isos + str(atom.GetIsotope()))
                     atom.SetIsotope(0)
         mol = _remove_hs(mol)
-        for atom in atoms_of(mol):
-            if atom.GetAtomicNum() == 7 and not atom.GetFormalCharge() and any(
-                    b.GetBondType() == DOUBLE and b.GetOtherAtom(atom).GetAtomicNum() == 8 for b in atom.GetBonds()) \
-                    and sum(b.GetBondTypeAsDouble() for b in atom.GetBonds()) == 5:
+        atoms, bonds = atoms_of(mol), bonds_of(mol)
+        pentavalent = False
+        for (i, _) in mol.GetSubstructMatches(N_OXO):
+            atom = atoms[i]
+            if sum(b.GetBondTypeAsDouble() for b in atom.GetBonds()) == 5:
                 atom.SetBoolProp("pentavalent", True)
-        mol, topo = _perceive(mol)
+                pentavalent = True
+        mol = _perceive(mol, atoms, bonds)
         # H counts only change on tautomeric nodes
-        for atom in atoms_of(mol):
-            atom.SetNumExplicitHs(atom.GetTotalNumHs())
+        for atom, hs in zip(atoms, map(Chem.Atom.GetTotalNumHs, atoms)):
+            atom.SetNumExplicitHs(hs)
             atom.SetNoImplicit(True)
-        return mol, topo
+        return _Prepared(mol, pentavalent, isotopes, atoms, bonds)
 
     def _atom_types(self, mol, acids=True):
         types = {}
@@ -336,6 +438,7 @@ class TautomerEnumerator:
     def _carbon_types(self, mol, types):
         """sp3 carbon donors and sp2 acceptors (slide 26)."""
         if self.carbon_donor != "Never":
+            aromatic = _aromatic_atoms(mol)
             donors = []
             for atom in atoms_of(mol):
                 if (atom.GetAtomicNum() != 6 or types[atom.GetIdx()] != OTHER or atom.GetFormalCharge()
@@ -343,7 +446,7 @@ class TautomerEnumerator:
                     continue
                 # Amide N and aromatic C neighbours do not count
                 nbrs = [n for n in atom.GetNeighbors() if not is_amide_n(n)
-                        and not (n.GetAtomicNum() == 6 and n.GetBoolProp("aromatic"))]
+                        and not (n.GetAtomicNum() == 6 and n.GetIdx() in aromatic)]
                 taut = sum(types[n.GetIdx()] != OTHER for n in nbrs)
                 one_three = sum(types[m.GetIdx()] == ACCEPTOR for n in nbrs if types[n.GetIdx()] in (ACCEPTOR, HYBRID)
                                 for m in n.GetNeighbors())
@@ -599,71 +702,82 @@ def _charges_balanced(mol, types):
 
 
 def _remove_hs(mol):
+    if mol.GetNumHeavyAtoms() == mol.GetNumAtoms():
+        mol.UpdatePropertyCache(strict=False)
+        return mol
     conf = mol.GetConformer() if mol.GetNumConformers() else None
-    for bond in bonds_of(mol):
-        bond.SetIntProp(BOND_NO, bond.GetIdx())
-    for atom in atoms_of(mol):
-        hs = [b for b in atom.GetBonds() if b.GetOtherAtom(atom).GetAtomicNum() == 1]
-        atom.SetIntProp(H_ATOMS, len(hs))
-        if hs and conf is not None:
-            points = [(b.GetIdx(), conf.GetAtomPosition(b.GetOtherAtomIdx(atom.GetIdx()))) for b in hs]
-            atom.SetProp(H_POS, " ".join(f"{i} {p.x} {p.y}" for i, p in points))
+    atoms, bonds = atoms_of(mol), bonds_of(mol)
+    zs = list(map(Chem.Atom.GetAtomicNum, atoms))
+    hs = {}
+    for i, u, v in zip(range(len(bonds)), map(Chem.Bond.GetBeginAtomIdx, bonds), map(Chem.Bond.GetEndAtomIdx, bonds)):
+        if conf is not None:
+            bonds[i].SetIntProp(BOND_NO, i)
+        if zs[v] == 1:
+            hs.setdefault(u, []).append((i, v))
+        if zs[u] == 1:
+            hs.setdefault(v, []).append((i, u))
+    for a, found in hs.items():
+        atoms[a].SetIntProp(H_ATOMS, len(found))
+        if conf is not None:
+            points = [(i, conf.GetAtomPosition(h)) for i, h in found]
+            atoms[a].SetProp(H_POS, " ".join(f"{i} {p.x} {p.y}" for i, p in points))
     return Chem.RemoveHs(mol, sanitize=False)
 
 
-def _set_kekule(mol, own):
+def _set_kekule(mol, own, atoms, bonds):
     for idx, order in own[0].items():
-        mol.GetBondWithIdx(idx).SetBondType(DOUBLE if order == 2 else SINGLE)
+        bonds[idx].SetBondType(DOUBLE if order == 2 else SINGLE)
     for idx in own[1]:
-        mol.GetAtomWithIdx(idx).SetNumExplicitHs(1)
+        atoms[idx].SetNumExplicitHs(1)
     mol.UpdatePropertyCache(strict=False)
 
 
-def _perceive(mol):
-    """Sanitize and Kekulize, marking ring atoms aromatic."""
-    orders = None if any(b.GetIsAromatic() for b in bonds_of(mol)) else [b.GetBondType() for b in bonds_of(mol)]
+def _perceive(mol, atoms=None, bonds=None):
+    """Sanitize and Kekulize the molecule in place; atoms and bonds as lists if known."""
+    if atoms is None:
+        atoms, bonds = atoms_of(mol), bonds_of(mol)
+    aromatic = any(map(Chem.Bond.GetIsAromatic, bonds))
+    orders = None if aromatic else list(map(Chem.Bond.GetBondType, bonds))
     own = kekulize(mol) if orders is None else None
     if own and own[2]:
         if not mol.GetNumConformers():
             # The SMILES reader rejects the record
             mol.SetBoolProp(UNKEKULIZABLE, True)
-            for atom in atoms_of(mol):
-                atom.SetBoolProp("aromatic", False)
-            return mol, None
+            return mol
         # The SD reader leaves such ring systems single
         for idx in own[2]:
-            bond = mol.GetBondWithIdx(idx)
+            bond = bonds[idx]
             bond.SetBondType(SINGLE)
             bond.SetIsAromatic(False)
-        for atom in atoms_of(mol):
+        for atom in atoms:
             if atom.GetIsAromatic() and not any(b.GetIsAromatic() for b in atom.GetBonds()):
                 atom.SetIsAromatic(False)
         mol.UpdatePropertyCache(strict=False)
     if own:
         # Our own Kekulé form first, for rings RDKit cannot kekulize
-        _set_kekule(mol, own)
-        for bond in bonds_of(mol):
+        _set_kekule(mol, own, atoms, bonds)
+        for bond in bonds:
             bond.SetIsAromatic(False)
-        for atom in atoms_of(mol):
+        for atom in atoms:
             atom.SetIsAromatic(False)
     sanitize(mol)
-    rekekulized = [b.GetIdx() for b in bonds_of(mol) if b.GetIsAromatic()]
+    rekekulized = [i for i, a in enumerate(map(Chem.Bond.GetIsAromatic, bonds)) if a] if orders else ()
     Chem.Kekulize(mol, clearAromaticFlags=True)
     # Kekulé input keeps its own form, aromatic input gets the one from kekulize
-    for idx in rekekulized if orders else ():
-        mol.GetBondWithIdx(idx).SetBondType(orders[idx])
+    for idx in rekekulized:
+        bonds[idx].SetBondType(orders[idx])
     if own:
-        _set_kekule(mol, own)
+        _set_kekule(mol, own, atoms, bonds)
+    return mol
+
+
+def _aromatic_atoms(mol):
+    """Atoms taken as aromatic."""
     atoms, bonds = atoms_of(mol), bonds_of(mol)
     if {b.GetBondType() for b in bonds} <= PLAIN_BONDS and all(a.GetAtomicNum() > 1 for a in atoms):
-        t = topology(mol)
-        aromatic = fast_aromatic_atoms(t, np.array([int(b.GetBondTypeAsDouble()) for b in bonds], np.int64),
-                                       np.array([a.GetTotalNumHs() for a in atoms], np.int64))
-    else:
-        t, aromatic = None, aromatic_atoms(mol)
-    for atom in atoms:
-        atom.SetBoolProp("aromatic", atom.GetIdx() in aromatic)
-    return mol, t
+        return fast_aromatic_atoms(topology(mol), np.array([int(b.GetBondTypeAsDouble()) for b in bonds], np.int64),
+                                   np.array([a.GetTotalNumHs() for a in atoms], np.int64))
+    return aromatic_atoms(mol)
 
 
 def _freeze(mol, types):
@@ -682,7 +796,55 @@ def _freeze(mol, types):
 
 def _search(zone, types, max_to_try=0):
     """(site states, bond orders) of each tautomer of the zone, in tautomer index order."""
-    return _Solutions(*search(zone_arrays(zone, types, max_to_try)))
+    return _Solutions(*search(*zone_arrays(zone, types, max_to_try)))
+
+
+_Prepared = namedtuple("_Prepared", "mol pentavalent isotopes atoms bonds")
+
+
+class _Arrays:
+    """What the compiled path read off a molecule, with its atom types and zones."""
+
+    def __init__(self, arr, types, zones, pentavalent, valid):
+        # valid: read from a molecule known to have no conformers and valid valences
+        self.arr, self.types, self.zones, self.pentavalent, self.valid = arr, types, zones, pentavalent, valid
+        self.flat = None  # zone solutions as fastsmiles.Solutions
+
+    def unpack(self):
+        """Atom types and zones as the molecule path takes them."""
+        z, order = self.zones, self.arr.order
+        a0, a1 = self.arr.a0.tolist(), self.arr.a1.tolist()
+        atoms, bonds, nodes = z.atoms.tolist(), z.bonds.tolist(), z.nodes.tolist()
+        zones = []
+        for k, row in enumerate(z.meta.tolist()):
+            zb, zn = bonds[z.bond_off[k]:z.bond_off[k + 1]], nodes[z.node_off[k]:z.node_off[k + 1]]
+            zones.append(_Zone(set(atoms[z.atom_off[k]:z.atom_off[k + 1]]), zn, dict.fromkeys(zn, 0),
+                               {b: (min(a0[b], a1[b]), max(a0[b], a1[b])) for b in zb}, {},
+                               (row[fastprep.DONORS], 0), {b for b in zb if order[b] == 2}, {}))
+        return dict(enumerate(self.types.tolist())), zones
+
+    def solutions(self):
+        """Solutions of each zone, from the flat arrays."""
+        f, meta = self.flat, self.zones.meta.tolist()
+        return [_Solutions(f.keys[f.key_off[k]:f.key_off[k + 1]].reshape(c, z[fastprep.NS]),
+                           f.bonds[f.bond_off[k]:f.bond_off[k + 1]].reshape(c, z[fastprep.NB]))
+                for k, (z, c) in enumerate(zip(meta, f.count.tolist()))]
+
+    def supported(self, prepared):
+        """Whether the writer handles the molecule: from SMILES, valid valences, tetrahedral stereo only."""
+        if (self.arr.atoms[fastprep.CHI] > 2).any():
+            return False
+        if self.valid:
+            return True
+        mol = prepared()
+        if mol.GetNumConformers():
+            return False
+        # Molecules RDKit only takes with relaxed valences give SMILES it cannot read back
+        try:
+            Chem.Mol(mol).UpdatePropertyCache(strict=True)
+        except Chem.rdchem.MolSanitizeException:
+            return False
+        return True
 
 
 class _Solutions(Sequence):
@@ -708,12 +870,14 @@ def _estimate(zone):
 def _rank_bonds(mol):
     """Bond order as in the SD file, or from SMILES with ring closures at their closing digit."""
     mol = Chem.Mol(mol)
-    tree = mol.GetNumAtoms() - len(Chem.GetMolFrags(mol))
-    for bond in bonds_of(mol):
-        if mol.GetNumConformers():
-            rank = bond.GetIdx()
-        else:
-            rank = 2 * max(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) + (bond.GetIdx() >= tree)
+    bonds = bonds_of(mol)
+    if mol.GetNumConformers():
+        ranks = range(len(bonds))
+    else:
+        tree = mol.GetNumAtoms() - len(Chem.GetMolFrags(mol))
+        ranks = [2 * max(u, v) + (i >= tree) for i, (u, v) in enumerate(zip(
+            map(Chem.Bond.GetBeginAtomIdx, bonds), map(Chem.Bond.GetEndAtomIdx, bonds)))]
+    for bond, rank in zip(bonds, ranks):
         bond.SetIntProp(RANK, rank)
     return mol
 
@@ -779,8 +943,6 @@ def _atom_type(atom):
     elif z == 6 and ndouble == 1 and bonds.count(SINGLE) + hs == (1 if abs(charge) == 1 else 2 if not charge else -1):
         return HYBRID
     return OTHER
-
-
 
 
 def _all_oxygens(atom):
