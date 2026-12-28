@@ -1,5 +1,6 @@
 """Comparison of our tautomers with reference output."""
 
+import os
 from concurrent.futures import ProcessPoolExecutor
 
 import pandas as pd
@@ -259,6 +260,8 @@ def compare(original, ref, ids=None, jobs=1, chunk=20, fragment=False, **options
     if jobs == 1:
         rows = [r for c in chunks for r in _compare_chunk(c)]
     else:
+        # Workers need no BLAS threads, whose buffers add up over many workers
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         with ProcessPoolExecutor(jobs) as pool:
             rows = [r for res in pool.map(_compare_chunk, chunks) for r in res]
     return pd.DataFrame(rows)
