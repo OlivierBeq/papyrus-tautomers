@@ -9,7 +9,7 @@ from rdkit import Chem
 from .aromaticity import GROUPS, atoms_of, bonds_of, ring_bonds, rings_of
 
 # What all tautomers of a molecule share: atom and bond rows, bonds of each atom, and rings then fused ring pair
-# envelopes ("units"), in bond order. Kernels take the arrays one by one, as numba is slow to pass
+# envelopes ("units"), in bond rank order. Kernels take the arrays one by one, as numba is slow to pass
 # tuples, and arrays to functions it does not inline.
 Topology = namedtuple("Topology", "atoms bonds nbr n_rings unit_start unit_bonds unit_atom_start unit_atoms pairs")
 Z, Q, RAD, DEG, IN_RING, RING_SIZE, ISO, PRIM_O, PRIM_S, START = range(10)

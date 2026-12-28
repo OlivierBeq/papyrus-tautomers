@@ -295,7 +295,7 @@ class TautomerEnumerator:
         self.isotopes = isotopes
 
     def enumerate(self, mol):
-        """Tautomers of mol in TautomerIndex order, as (tautomer, score) pairs with score=True.
+        """Tautomers of mol in tautomer index order, as (tautomer, score) pairs with score=True.
 
         Empty when there are more than max_tautomers; a molecule without tautomers gives itself.
         """

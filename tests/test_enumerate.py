@@ -148,9 +148,9 @@ def test_stereo_from_coordinates():
     rdDepictor.Compute2DCoords(mol)
     mol = Chem.MolFromMolBlock(Chem.MolToMolBlock(mol), sanitize=False)
     result = TautomerEnumerator(max_tautomers=1000000, estimate=False).run(mol)
-    ref = ["CC(C1C=CC(C=NN\\C(=C(/C(=O)C=C2)\\C=C2)\\O)=CC=1)C", "CC(C1C=CC(C=NNC(C2C(O)=CC=CC=2)=O)=CC=1)C",
+    expected = ["CC(C1C=CC(C=NN\\C(=C(/C(=O)C=C2)\\C=C2)\\O)=CC=1)C", "CC(C1C=CC(C=NNC(C2C(O)=CC=CC=2)=O)=CC=1)C",
           "CC(C1C=CC(C=N\\N=C(\\C2C(O)=CC=CC=2)/O)=CC=1)C"]
-    assert sorted(Chem.MolToSmiles(t) for t in list(result)) == sorted(Chem.CanonSmiles(s) for s in ref)
+    assert sorted(Chem.MolToSmiles(t) for t in list(result)) == sorted(Chem.CanonSmiles(s) for s in expected)
 
 
 def test_smiles_input_loses_ez():
@@ -204,7 +204,7 @@ def test_no_stereo_on_axis():
         "CC(=O)NNC(C)=O", "CC(=O)NN=C(C)O", "CC(=O)N/N=C(/C)O", "CC(O)=N/N=C(/C)O"]
 
 
-@pytest.mark.parametrize("smiles,ref", [
+@pytest.mark.parametrize("smiles,expected", [
     ("C1(SC2=NC(C)=NN2)CS(=O)(=O)C=C1", ["Cc1nnc(SC2C=CS(=O)(=O)C2)[nH]1", "Cc1n[nH]c(SC2C=CS(=O)(=O)C2)n1",
                                          "Cc1nc(SC2C=CS(=O)(=O)C2)n[nH]1"]),
     ("O=C1CC2=CC=CC=C2C(=O)N1", ["O=C1N=C(O)Cc2ccccc21", "O=C1Cc2ccccc2C(O)=N1", "O=C1Cc2ccccc2C(=O)N1"]),
@@ -214,19 +214,19 @@ def test_no_stereo_on_axis():
      ["CC(=O)C(=Cn1c(S)nc2ccccc21)C(O)=Nc1ccccc1C", "CC(=O)C(=Cn1c(=S)[nH]c2ccccc21)C(O)=Nc1ccccc1C",
       "CC(=O)C(=Cn1c(S)nc2ccccc21)C(=O)Nc1ccccc1C", "CC(=O)C(=Cn1c(=S)[nH]c2ccccc21)C(=O)Nc1ccccc1C"]),
 ])
-def test_order(smiles, ref):
-    # TautomerIndex order follows the input atom order (reference output from SD files)
+def test_order(smiles, expected):
+    # Tautomer order follows the input atom order (reference output from SD files)
     result = TautomerEnumerator(max_tautomers=1000000, estimate=False).run(Chem.MolFromSmiles(smiles, sanitize=False))
     ours = [Chem.MolToSmiles(t, isomericSmiles=False) for t in result.generate()]
-    assert ours == [Chem.MolToSmiles(Chem.MolFromSmiles(s), isomericSmiles=False) for s in ref]
+    assert ours == [Chem.MolToSmiles(Chem.MolFromSmiles(s), isomericSmiles=False) for s in expected]
 
 
 def test_order_ring_closure():
     # From SMILES, a ring closure bond comes where its digit closes the ring
     result = TautomerEnumerator(**SET4).run(Chem.MolFromSmiles("c1(nc[nH]c1)C(=O)CCCCCCC(C)C", sanitize=False))
-    ref = ["CC(C)CCCCCCC(=O)C1C=NC=N1", "CC(C)CCCCCCC(=O)C1=NCN=C1", "CC(C)CCCCCCC(=O)C1=NC=NC1",
+    expected = ["CC(C)CCCCCCC(=O)C1C=NC=N1", "CC(C)CCCCCCC(=O)C1=NCN=C1", "CC(C)CCCCCCC(=O)C1=NC=NC1",
           "CC(C)CCCCCCC(=O)c1cnc[nH]1", "CC(C)CCCCCCC(=O)c1c[nH]cn1", "CC(C)CCCCCCC(O)=C1C=NC=N1"]
-    assert [Chem.MolToSmiles(t) for t in result.generate()] == [Chem.CanonSmiles(s) for s in ref]
+    assert [Chem.MolToSmiles(t) for t in result.generate()] == [Chem.CanonSmiles(s) for s in expected]
 
 
 def test_input_kekule_form():
