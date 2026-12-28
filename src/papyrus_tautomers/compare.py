@@ -153,7 +153,7 @@ def compare_canonical(mol_id, smiles, expected, enumerator=None):
         return row
     row["smiles"] = Chem.MolToSmiles(mol)
     try:
-        result = enumerator.enumerate(read_input(smiles, sanitize=False))
+        result = enumerator.run(read_input(smiles, sanitize=False))
         canonical = result.canonical()
     except Exception as exc:
         row.update(error=f"{type(exc).__name__}: {exc}", ok=False)
@@ -189,7 +189,7 @@ def compare_one(mol_id, smiles, expected, enumerator=None, max_structures=20000)
     row["smiles"] = Chem.MolToSmiles(mol)
     try:
         # Unsanitized, so that onium rings keep their Kekulé form
-        result = enumerator.enumerate(read_input(smiles, sanitize=False))
+        result = enumerator.run(read_input(smiles, sanitize=False))
     except Exception as exc:
         row.update(error=f"{type(exc).__name__}: {exc}", ok=False)
         return row

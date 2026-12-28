@@ -159,16 +159,12 @@ class TautomerResult:
             if i + 1 == self.count:
                 return
 
-    @property
-    def tautomers(self):
-        return list(self)
-
     def canonical(self):
-        """Top scoring tautomer, ties broken by canonical SMILES then the highest index."""
+        """Top scoring tautomer as a molecule, ties broken by canonical SMILES then the highest index."""
         if self.failed:
             return None
         if self.count < 2:
-            return next(iter(self))
+            return next(self.generate())
         first = [s[0] for s in self.solutions]
         if not self.fragment:
             return self._top_combined(first)
@@ -281,12 +277,12 @@ class TautomerEnumerator:
 
     def __init__(self, max_tautomers=10000, estimate=True, carbon_donor="Never",
                  sp2_acceptors=False, amides="All", charges=False, isotopes=False, max_to_try=0, fragment=False,
-                 smiles=False, scores=False):
+                 smiles=False, score=False):
         if carbon_donor not in CARBON_DONOR or amides not in AMIDES:
             raise ValueError("unknown option")
-        # Tautomers as SMILES instead of molecules, and with their scores
+        # Tautomers as SMILES instead of molecules, and with their scores (the higher the better)
         self.smiles = smiles
-        self.scores = scores
+        self.score = score
         self.max_tautomers = max_tautomers
         self.estimate = estimate
         self.max_to_try = max_to_try
@@ -299,6 +295,23 @@ class TautomerEnumerator:
         self.isotopes = isotopes
 
     def enumerate(self, mol):
+        """Tautomers of mol in TautomerIndex order, as (tautomer, score) pairs with score=True.
+
+        Empty when there are more than max_tautomers; a molecule without tautomers gives itself.
+        """
+        return list(self.run(mol))
+
+    def canonicalize(self, mol):
+        """Top scoring tautomer of mol, as (tautomer, score) with score=True; None if there are too many."""
+        from .score import score
+        best = self.run(mol).canonical()
+        if best is None:
+            return None
+        out = Chem.MolToSmiles(best) if self.smiles else best
+        return (out, score(best)) if self.score else out
+
+    def run(self, mol):
+        """Tautomers of mol with their count and whether they failed, as a TautomerResult."""
         if self.carbon_donor == "Never" and not self.charges:
             read = fastprep.read(mol)
             if read is not None:
@@ -318,7 +331,7 @@ class TautomerEnumerator:
         if self.charges:
             if not _charges_balanced(mol, types):
                 # No tautomers at all then
-                return TautomerResult(generate=lambda: iter([mol]), smiles=self.smiles, scores=self.scores)
+                return TautomerResult(generate=lambda: iter([mol]), smiles=self.smiles, scores=self.score)
             _charge_types(mol, types)
         zones = self._zones(mol, types)
         estimates = [_estimate(z) for z in zones]
@@ -340,7 +353,7 @@ class TautomerEnumerator:
         result.generate = lambda: (self._build(mol, types, zones, c) for c in _ordered(zones, solutions))
         result.solutions = solutions
         result.build = lambda combo: self._build(mol, types, zones, combo)
-        result.mol, result.zones, result.types, result.smiles, result.scores = mol, zones, types, self.smiles, self.scores
+        result.mol, result.zones, result.types, result.smiles, result.scores = mol, zones, types, self.smiles, self.score
         return result
 
     def _enumerate_arrays(self, prepare, arr, pentavalent, valid):
@@ -366,7 +379,7 @@ class TautomerEnumerator:
         result.generate = lambda: (self._build(result.mol, result.types, result.zones, c)
                                    for c in _ordered(result.zones, result.solutions))
         result.build = lambda combo: self._build(result.mol, result.types, result.zones, combo)
-        result.prepare, result.smiles, result.scores = prepare, self.smiles, self.scores
+        result.prepare, result.smiles, result.scores = prepare, self.smiles, self.score
         return result
 
     def _prepare(self, mol):

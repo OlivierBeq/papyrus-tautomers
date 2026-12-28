@@ -28,7 +28,7 @@ def to_records(mol_id, result, smiles=None):
     if result.failed:
         return []
     if result.count < 2:
-        return [{"molecule_id": mol_id, "Smiles": smiles or Chem.MolToSmiles(result.tautomers[0]),
+        return [{"molecule_id": mol_id, "Smiles": smiles or Chem.MolToSmiles(next(iter(result))),
                  "TautomerIndex": None, "NumberOfTautomers": None}]
     return [{"molecule_id": mol_id, "Smiles": Chem.MolToSmiles(t), "TautomerIndex": i,
-             "NumberOfTautomers": written_count(result.count)} for i, t in enumerate(result.tautomers, 1)]
+             "NumberOfTautomers": written_count(result.count)} for i, t in enumerate(result, 1)]

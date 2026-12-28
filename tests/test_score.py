@@ -42,17 +42,17 @@ def test_reference_canonical_smiles(ref):
 
 
 def test_canonical_top_score():
-    result = TautomerEnumerator().enumerate(Chem.MolFromSmiles("Oc1ccccn1"))
+    result = TautomerEnumerator().run(Chem.MolFromSmiles("Oc1ccccn1"))
     assert Chem.MolToSmiles(result.canonical()) == "Oc1ccccn1"
 
 
 def test_canonical_no_tautomers():
-    result = TautomerEnumerator().enumerate(Chem.MolFromSmiles("CCO"))
+    result = TautomerEnumerator().run(Chem.MolFromSmiles("CCO"))
     assert Chem.MolToSmiles(result.canonical()) == "CCO"
 
 
 def test_fragment_canonical():
     # Two independent zones: each picks its own best form
     mol = Chem.MolFromSmiles("Oc1ccccn1.CC(=O)NC")
-    fragment = TautomerEnumerator(fragment=True).enumerate(mol).canonical()
-    assert Chem.MolToSmiles(fragment) == Chem.MolToSmiles(TautomerEnumerator().enumerate(mol).canonical())
+    fragment = TautomerEnumerator(fragment=True).run(mol).canonical()
+    assert Chem.MolToSmiles(fragment) == Chem.MolToSmiles(TautomerEnumerator().run(mol).canonical())

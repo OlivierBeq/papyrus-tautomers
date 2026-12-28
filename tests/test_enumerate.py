@@ -10,8 +10,8 @@ from papyrus_tautomers.score import score
 
 
 def tautomers(smiles, **kwargs):
-    result = TautomerEnumerator(**kwargs).enumerate(Chem.MolFromSmiles(smiles, sanitize=False))
-    return result, [Chem.MolToSmiles(t) for t in result.tautomers]
+    result = TautomerEnumerator(**kwargs).run(Chem.MolFromSmiles(smiles, sanitize=False))
+    return result, [Chem.MolToSmiles(t) for t in list(result)]
 
 
 @pytest.mark.parametrize("smiles,count", [
@@ -105,13 +105,13 @@ def test_single_bond_between_aromatic_atoms_kekulized():
 
 
 def test_unkekulizable_smiles_fails():
-    assert TautomerEnumerator().enumerate(Chem.MolFromSmiles("Oc1cccc1", sanitize=False)).failed
+    assert TautomerEnumerator().run(Chem.MolFromSmiles("Oc1cccc1", sanitize=False)).failed
 
 
 def test_fragment_based_skips_true_count():
     mol = Chem.MolFromSmiles("Oc1ccccn1.Oc1ccccn1.Oc1ccccn1")
-    assert TautomerEnumerator(max_tautomers=4).enumerate(mol).failed
-    result = TautomerEnumerator(max_tautomers=4, fragment=True).enumerate(mol)
+    assert TautomerEnumerator(max_tautomers=4).run(mol).failed
+    result = TautomerEnumerator(max_tautomers=4, fragment=True).run(mol)
     assert not result.failed and result.count == 8 and result.canonical() is not None
 
 
@@ -147,10 +147,10 @@ def test_stereo_from_coordinates():
     rdDepictor.SetPreferCoordGen(False)
     rdDepictor.Compute2DCoords(mol)
     mol = Chem.MolFromMolBlock(Chem.MolToMolBlock(mol), sanitize=False)
-    result = TautomerEnumerator(max_tautomers=1000000, estimate=False).enumerate(mol)
+    result = TautomerEnumerator(max_tautomers=1000000, estimate=False).run(mol)
     ref = ["CC(C1C=CC(C=NN\\C(=C(/C(=O)C=C2)\\C=C2)\\O)=CC=1)C", "CC(C1C=CC(C=NNC(C2C(O)=CC=CC=2)=O)=CC=1)C",
           "CC(C1C=CC(C=N\\N=C(\\C2C(O)=CC=CC=2)/O)=CC=1)C"]
-    assert sorted(Chem.MolToSmiles(t) for t in result.tautomers) == sorted(Chem.CanonSmiles(s) for s in ref)
+    assert sorted(Chem.MolToSmiles(t) for t in list(result)) == sorted(Chem.CanonSmiles(s) for s in ref)
 
 
 def test_smiles_input_loses_ez():
@@ -167,8 +167,8 @@ def test_wavy_bond_stays_either_once_double():
     lines = Chem.MolToMolBlock(mol).split("\n")
     i = next(k for k, line in enumerate(lines) if line.split()[:3] == ["4", "5", "1"])
     lines[i] = lines[i][:9] + "  4"
-    result = TautomerEnumerator().enumerate(Chem.MolFromMolBlock("\n".join(lines), sanitize=False))
-    assert sorted(Chem.MolToSmiles(t) for t in result.tautomers) == ["CN/C=C/C=O", "CN=C/C=C/O"]
+    result = TautomerEnumerator().run(Chem.MolFromMolBlock("\n".join(lines), sanitize=False))
+    assert sorted(Chem.MolToSmiles(t) for t in list(result)) == ["CN/C=C/C=O", "CN=C/C=C/O"]
 
 
 def test_stereo_of_diene_drawn_with_h():
@@ -186,8 +186,8 @@ def test_stereo_of_diene_drawn_with_h():
     block += "".join("%10.4f%10.4f    0.0000 %-3s 0  0\n" % (x, y, s) for s, x, y in atoms)
     block += "".join("%3d%3d%3d  0\n" % bond for bond in bonds) + "M  END\n"
     mol = Chem.MolFromMolBlock(block, sanitize=False, removeHs=False)
-    result = TautomerEnumerator().enumerate(mol)
-    assert [Chem.MolToSmiles(t) for t in result.tautomers] == [
+    result = TautomerEnumerator().run(mol)
+    assert [Chem.MolToSmiles(t) for t in list(result)] == [
         "C/C=C\\C(C)=C\\CNC(=O)C(C)=O", "C/C=C\\C(C)=C\\C/N=C(\\O)C(C)=O"]
 
 
@@ -199,8 +199,8 @@ def test_no_stereo_on_axis():
     block = "\n  test  2D\n\n%3d%3d  0  0  0  0            999 V2000\n" % (len(atoms), len(bonds))
     block += "".join("%10.4f%10.4f    0.0000 %-3s 0  0\n" % (x, y, s) for s, x, y in atoms)
     block += "".join("%3d%3d%3d  0\n" % bond for bond in bonds) + "M  END\n"
-    result = TautomerEnumerator().enumerate(Chem.MolFromMolBlock(block, sanitize=False, removeHs=False))
-    assert [Chem.MolToSmiles(t) for t in result.tautomers] == [
+    result = TautomerEnumerator().run(Chem.MolFromMolBlock(block, sanitize=False, removeHs=False))
+    assert [Chem.MolToSmiles(t) for t in list(result)] == [
         "CC(=O)NNC(C)=O", "CC(=O)NN=C(C)O", "CC(=O)N/N=C(/C)O", "CC(O)=N/N=C(/C)O"]
 
 
@@ -216,14 +216,14 @@ def test_no_stereo_on_axis():
 ])
 def test_order(smiles, ref):
     # TautomerIndex order follows the input atom order (reference output from SD files)
-    result = TautomerEnumerator(max_tautomers=1000000, estimate=False).enumerate(Chem.MolFromSmiles(smiles, sanitize=False))
+    result = TautomerEnumerator(max_tautomers=1000000, estimate=False).run(Chem.MolFromSmiles(smiles, sanitize=False))
     ours = [Chem.MolToSmiles(t, isomericSmiles=False) for t in result.generate()]
     assert ours == [Chem.MolToSmiles(Chem.MolFromSmiles(s), isomericSmiles=False) for s in ref]
 
 
 def test_order_ring_closure():
     # From SMILES, a ring closure bond comes where its digit closes the ring
-    result = TautomerEnumerator(**SET4).enumerate(Chem.MolFromSmiles("c1(nc[nH]c1)C(=O)CCCCCCC(C)C", sanitize=False))
+    result = TautomerEnumerator(**SET4).run(Chem.MolFromSmiles("c1(nc[nH]c1)C(=O)CCCCCCC(C)C", sanitize=False))
     ref = ["CC(C)CCCCCCC(=O)C1C=NC=N1", "CC(C)CCCCCCC(=O)C1=NCN=C1", "CC(C)CCCCCCC(=O)C1=NC=NC1",
           "CC(C)CCCCCCC(=O)c1cnc[nH]1", "CC(C)CCCCCCC(=O)c1c[nH]cn1", "CC(C)CCCCCCC(O)=C1C=NC=N1"]
     assert [Chem.MolToSmiles(t) for t in result.generate()] == [Chem.CanonSmiles(s) for s in ref]
@@ -300,13 +300,13 @@ def test_estimate_fails():
               "c(O)c(OC(=O)c3cc(O)c(O)c(O)c3)c2)C(OC(=O)c2cc(O)c(O)c(OC(=O)c3cc(O)c(O)c(O)c3)c2)C1OC(=O)c1cc"
               "(O)c(O)c(OC(=O)c2cc(O)c(O)c(O)c2)c1)c1cc(O)c(O)c(O)c1")
     mol = Chem.MolFromSmiles(tannic)
-    assert TautomerEnumerator().enumerate(mol).failed
-    assert TautomerEnumerator(estimate=False).enumerate(mol).count == 1024
+    assert TautomerEnumerator().run(mol).failed
+    assert TautomerEnumerator(estimate=False).run(mol).count == 1024
 
 
 def test_unsanitizable():
     mol = mol_from_smiles("CC(NC1CC(C)(C)[N](=O)C(C)(C)C1)=O")
-    assert TautomerEnumerator().enumerate(mol).count == 2
+    assert TautomerEnumerator().run(mol).count == 2
 
 
 def _same(smiles):
@@ -326,12 +326,12 @@ def _same(smiles):
 ])
 def test_smiles_and_scores_match_molecules(smiles):
     mol = Chem.MolFromSmiles(smiles, sanitize=False)
-    mols = list(TautomerEnumerator().enumerate(Chem.Mol(mol)))
-    fast = list(TautomerEnumerator(smiles=True, scores=True).enumerate(Chem.Mol(mol)))
+    mols = list(TautomerEnumerator().run(Chem.Mol(mol)))
+    fast = list(TautomerEnumerator(smiles=True, score=True).run(Chem.Mol(mol)))
     assert [_same(s) for s, _ in fast] == [Chem.MolToSmiles(m) for m in mols]
     assert [v for _, v in fast] == [score(m) for m in mols]
-    assert list(TautomerEnumerator(smiles=True).enumerate(Chem.Mol(mol))) == [s for s, _ in fast]
-    assert [Chem.MolToSmiles(m) for m, _ in TautomerEnumerator(scores=True).enumerate(Chem.Mol(mol))] == \
+    assert list(TautomerEnumerator(smiles=True).run(Chem.Mol(mol))) == [s for s, _ in fast]
+    assert [Chem.MolToSmiles(m) for m, _ in TautomerEnumerator(score=True).run(Chem.Mol(mol))] == \
         [Chem.MolToSmiles(m) for m in mols]
 
 
@@ -339,8 +339,22 @@ def test_smiles_from_sd_input():
     mol = Chem.MolFromSmiles("CC(=O)NN=CC1=CC=CC=N1")
     rdDepictor.Compute2DCoords(mol)
     sd = Chem.MolFromMolBlock(Chem.MolToMolBlock(mol), sanitize=False, removeHs=False)
-    mols = [Chem.MolToSmiles(m) for m in TautomerEnumerator().enumerate(Chem.Mol(sd))]
-    assert list(TautomerEnumerator(smiles=True).enumerate(Chem.Mol(sd))) == mols
+    mols = [Chem.MolToSmiles(m) for m in TautomerEnumerator().run(Chem.Mol(sd))]
+    assert list(TautomerEnumerator(smiles=True).run(Chem.Mol(sd))) == mols
+
+
+def test_enumerate_and_canonicalize():
+    mol = Chem.MolFromSmiles("O=C1C=CC=CN1", sanitize=False)
+    tautomers = TautomerEnumerator().enumerate(Chem.Mol(mol))
+    assert len(tautomers) == 2 and all(isinstance(t, Chem.Mol) for t in tautomers)
+    pairs = TautomerEnumerator(smiles=True, score=True).enumerate(Chem.Mol(mol))
+    best, value = TautomerEnumerator(smiles=True, score=True).canonicalize(Chem.Mol(mol))
+    assert best == "Oc1ccccn1" and value == max(v for _, v in pairs)
+    assert Chem.MolToSmiles(TautomerEnumerator().canonicalize(Chem.Mol(mol))) == best
+    assert TautomerEnumerator(smiles=True).enumerate(Chem.MolFromSmiles("CCO", sanitize=False)) == ["CCO"]
+    assert TautomerEnumerator(smiles=True).canonicalize(Chem.MolFromSmiles("CCO", sanitize=False)) == "CCO"
+    failed = Chem.MolFromSmiles("Oc1cccc1", sanitize=False)
+    assert TautomerEnumerator().enumerate(failed) == [] and TautomerEnumerator().canonicalize(failed) is None
 
 
 def test_unknown_option():
