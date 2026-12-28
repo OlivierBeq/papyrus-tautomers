@@ -1,5 +1,6 @@
 """Tautomer enumeration after Sayle & Delany (EuroMUG99)."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import product
 from math import comb, prod
@@ -8,8 +9,10 @@ import networkx as nx
 import numpy as np
 from rdkit import Chem, Geometry
 
-from .aromaticity import H_ATOMS, KEKULE, aromatic_atoms, kekulize
+from .aromaticity import H_ATOMS, KEKULE, aromatic_atoms, atoms_of, bonds_of, kekulize
+from .fastscore import PLAIN_BONDS, aromatic_atoms as fast_aromatic_atoms, topology
 from .score import is_amide_n
+from .search import search, zone_arrays
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
 CHALCOGENS = {8, 16, 34, 52}
@@ -42,9 +45,56 @@ class TautomerResult:
     build: object = field(default=None, repr=False)  # tautomer from one solution per zone
     mol: object = field(default=None, repr=False)
     zone_atoms: list = field(default_factory=list, repr=False)
+    smiles: bool = False  # yield SMILES instead of molecules
+    scores: bool = False  # yield (tautomer, score) pairs
+    zones: list = field(default_factory=list, repr=False)
+    types: dict = field(default_factory=dict, repr=False)
+    topology: object = field(default=None, repr=False)
 
     def __iter__(self):
-        return iter(()) if self.failed else self.generate()
+        if self.failed:
+            return iter(())
+        if not (self.smiles or self.scores):
+            return self.generate()
+        return self._fast()
+
+    def _fast(self):
+        """SMILES and scores written from the zone solutions, falling back to built molecules where needed."""
+        from . import fastsmiles
+        from .score import score
+        if self.count < 2 or not self.zones:
+            for mol in self.generate():
+                out = Chem.MolToSmiles(mol) if self.smiles else mol
+                yield (out, score(mol)) if self.scores else out
+            return
+        sols = fastsmiles.solutions(self.zones, self.solutions)
+        plain = fastsmiles.scorable(self.mol, self.zones)
+        writable = self.smiles and fastsmiles.supported(self.mol, plain)
+        scorable = self.scores and plain
+        if writable or scorable:
+            p = fastsmiles.plan(self.mol, self.zones, self.types)
+            topo = (self.topology or topology(self.mol)) if scorable else fastsmiles.no_topology()
+            fast = fastsmiles.generate(p, sols, topo, self.count, writable, scorable)
+        else:
+            fast = iter(lambda: (None, None), 0)
+        if writable and (scorable or not self.scores):
+            for i, (smiles, value) in enumerate(fast):
+                if smiles is None:
+                    smiles = Chem.MolToSmiles(self.build(fastsmiles.combo(sols, self.solutions, i)))
+                yield (smiles, value) if self.scores else smiles
+            return
+        mols = None if writable else self.generate()
+        for i, (smiles, value) in enumerate(fast):
+            mol = next(mols) if mols is not None else None
+            if mol is None and (smiles is None or not self.smiles or self.scores and value is None):
+                mol = self.build(fastsmiles.combo(sols, self.solutions, i))
+            out = (smiles if smiles is not None else Chem.MolToSmiles(mol)) if self.smiles else mol
+            if self.scores:
+                yield out, value if value is not None else score(mol)
+            else:
+                yield out
+            if i + 1 == self.count:
+                return
 
     @property
     def tautomers(self):
@@ -167,9 +217,13 @@ class TautomerEnumerator:
     """Enumerate tautomers of molecules and pick their canonical tautomer."""
 
     def __init__(self, max_tautomers=10000, estimate=True, carbon_donor="Never",
-                 sp2_acceptors=False, amides="All", charges=False, isotopes=False, max_to_try=0, fragment=False):
+                 sp2_acceptors=False, amides="All", charges=False, isotopes=False, max_to_try=0, fragment=False,
+                 smiles=False, scores=False):
         if carbon_donor not in CARBON_DONOR or amides not in AMIDES:
             raise ValueError("unknown option")
+        # Tautomers as SMILES instead of molecules, and with their scores
+        self.smiles = smiles
+        self.scores = scores
         self.max_tautomers = max_tautomers
         self.estimate = estimate
         self.max_to_try = max_to_try
@@ -182,14 +236,14 @@ class TautomerEnumerator:
         self.isotopes = isotopes
 
     def enumerate(self, mol):
-        mol = self._prepare(_rank_bonds(mol))
+        mol, topo = self._prepare(_rank_bonds(mol))
         if mol.HasProp(UNKEKULIZABLE):
             return TautomerResult(failed=True)
         types = self._atom_types(mol)
         if self.charges:
             if not _charges_balanced(mol, types):
                 # No tautomers at all then
-                return TautomerResult(generate=lambda: iter([mol]))
+                return TautomerResult(generate=lambda: iter([mol]), smiles=self.smiles, scores=self.scores)
             _charge_types(mol, types)
         zones = self._zones(mol, types)
         estimates = [_estimate(z) for z in zones]
@@ -199,34 +253,37 @@ class TautomerEnumerator:
                 or any(e > self.max_tautomers for e in estimates)):
             result.failed = True
             return result
-        solutions = [_Fragment(z, types, self.max_to_try).run() for z in zones]
+        solutions = [_search(z, types, self.max_to_try) for z in zones]
         result.count = prod(len(s) for s in solutions)
         # The fragment-based canonical tautomer never checks the true count
         if (self.max_tautomers or 0) > 0 and result.count > self.max_tautomers and not self.fragment:
             result.failed = True
             return result
-        result.charge = any(len({tuple(st for n, st in zip(z.nodes, s[0]) if z.kind[n]) for s in sols}) > 1
-                            for z, sols in zip(zones, solutions))
+        result.charge = any(any(z.kind.values()) and len(
+            {tuple(st for n, st in zip(z.nodes, s[0]) if z.kind[n]) for s in sols}) > 1
+            for z, sols in zip(zones, solutions))
         result.generate = lambda: (self._build(mol, types, zones, c) for c in _ordered(zones, solutions))
         result.solutions = solutions
         result.build = lambda combo: self._build(mol, types, zones, combo)
         result.mol, result.zone_atoms = mol, [z.atoms for z in zones]
+        result.zones, result.types, result.smiles, result.scores = zones, types, self.smiles, self.scores
+        result.topology = topo
         return result
 
     def _prepare(self, mol):
         mol = Chem.Mol(mol)
-        if self.isotopes and any(a.GetAtomicNum() == 1 and a.GetIsotope() for a in mol.GetAtoms()):
+        if self.isotopes and any(a.GetAtomicNum() == 1 and a.GetIsotope() for a in atoms_of(mol)):
             # Isotopic H move only from donors
             plain = Chem.Mol(mol)
-            for atom in plain.GetAtoms():
+            for atom in atoms_of(plain):
                 if atom.GetAtomicNum() == 1:
                     atom.SetIsotope(0)
-            plain = _perceive(_remove_hs(plain))
-            heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() != 1]
+            plain = _perceive(_remove_hs(plain))[0]
+            heavy = [a.GetIdx() for a in atoms_of(mol) if a.GetAtomicNum() != 1]
             donors = set(heavy)
             if len(heavy) == plain.GetNumAtoms():
                 donors = {heavy[i] for i, t in self._atom_types(plain, acids=False).items() if t == DONOR}
-            for atom in mol.GetAtoms():
+            for atom in atoms_of(mol):
                 if atom.GetAtomicNum() == 1 and (not atom.GetDegree() or any(
                         n.GetIdx() in donors for n in atom.GetNeighbors())):
                     # The donor carries its isotopes along with the H it gives away
@@ -235,25 +292,25 @@ class TautomerEnumerator:
                         n.SetProp("_iso", isos + str(atom.GetIsotope()))
                     atom.SetIsotope(0)
         mol = _remove_hs(mol)
-        for atom in mol.GetAtoms():
+        for atom in atoms_of(mol):
             if atom.GetAtomicNum() == 7 and not atom.GetFormalCharge() and any(
                     b.GetBondType() == DOUBLE and b.GetOtherAtom(atom).GetAtomicNum() == 8 for b in atom.GetBonds()) \
                     and sum(b.GetBondTypeAsDouble() for b in atom.GetBonds()) == 5:
                 atom.SetBoolProp("pentavalent", True)
-        mol = _perceive(mol)
+        mol, topo = _perceive(mol)
         # H counts only change on tautomeric nodes
-        for atom in mol.GetAtoms():
+        for atom in atoms_of(mol):
             atom.SetNumExplicitHs(atom.GetTotalNumHs())
             atom.SetNoImplicit(True)
-        return mol
+        return mol, topo
 
     def _atom_types(self, mol, acids=True):
         types = {}
-        for atom in mol.GetAtoms():
+        for atom in atoms_of(mol):
             types[atom.GetIdx()] = _atom_type(atom)
         # Carbons with two terminal O (acids, carboxylates, C=C(OH)2, carbonate monoesters) are not tautomerized,
         # unless their H is an isotope
-        for atom in mol.GetAtoms():
+        for atom in atoms_of(mol):
             if atom.GetAtomicNum() != 6 or not acids:
                 continue
             oxygens = [n for n in atom.GetNeighbors() if n.GetAtomicNum() == 8 and n.GetDegree() == 1]
@@ -261,7 +318,7 @@ class TautomerEnumerator:
                     and not any(o.HasProp("_iso") and o.GetProp("_iso").strip("0 ") for o in oxygens):
                 for idx in [o.GetIdx() for o in oxygens] + [atom.GetIdx()]:
                     types[idx] = OTHER
-        for atom in mol.GetAtoms():
+        for atom in atoms_of(mol):
             i = atom.GetIdx()
             if types[i] != DONOR:
                 continue
@@ -280,7 +337,7 @@ class TautomerEnumerator:
         """sp3 carbon donors and sp2 acceptors (slide 26)."""
         if self.carbon_donor != "Never":
             donors = []
-            for atom in mol.GetAtoms():
+            for atom in atoms_of(mol):
                 if (atom.GetAtomicNum() != 6 or types[atom.GetIdx()] != OTHER or atom.GetFormalCharge()
                         or not atom.GetTotalNumHs() or any(b.GetBondType() != SINGLE for b in atom.GetBonds())):
                     continue
@@ -302,14 +359,24 @@ class TautomerEnumerator:
 
     @staticmethod
     def _zones(mol, types):
-        graph = nx.Graph()
-        graph.add_nodes_from(i for i, t in types.items() if t != OTHER)
-        for bond in mol.GetBonds():
+        live = [i for i, t in types.items() if t != OTHER]
+        adj = {a: [] for a in live}
+        for bond in bonds_of(mol):
             a, b = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
             if types[a] != OTHER and types[b] != OTHER:
-                graph.add_edge(a, b, idx=bond.GetIdx())
-        zones = []
-        for atoms in nx.connected_components(graph):
+                adj[a].append((bond.GetIdx(), b))
+                adj[b].append((bond.GetIdx(), a))
+        zones, seen = [], set()
+        for root in sorted(live):
+            if root in seen:
+                continue
+            atoms, todo = {root}, [root]
+            while todo:
+                for _, b in adj[todo.pop()]:
+                    if b not in atoms:
+                        atoms.add(b)
+                        todo.append(b)
+            seen |= atoms
             # Searched in input atom order
             nodes = sorted(a for a in atoms if types[a] in NODE_KIND)
             kind = {a: NODE_KIND[types[a]] for a in nodes}
@@ -317,18 +384,22 @@ class TautomerEnumerator:
             sizes = (sum(k == 0 for k in kind.values()), sum(k == 1 for k in kind.values()))
             if not any(0 < t < s for t, s in zip(tokens, sizes)):
                 continue
-            sub = graph.subgraph(atoms)
-            bonds = {d["idx"]: (a, b) for a, b, d in sub.edges(data=True)}
-            adj = {a: [(d["idx"], b) for b, d in sub[a].items()] for a in atoms}
-            double = {b for b in bonds if mol.GetBondWithIdx(b).GetBondType() == DOUBLE}
-            rank = {b: mol.GetBondWithIdx(b).GetIntProp(RANK) if mol.GetBondWithIdx(b).HasProp(RANK) else b
-                    for b in bonds}
-            zones.append(_Zone(set(atoms), nodes, kind, bonds, adj, tokens, double, rank))
+            # Each bond from its lower atom, in bond order
+            bonds, done = {}, set()
+            for a in sorted(atoms):
+                for idx, b in adj[a]:
+                    if b not in done:
+                        bonds[idx] = (a, b)
+                done.add(a)
+            bond = mol.GetBondWithIdx
+            double = {b for b in bonds if bond(b).GetBondType() == DOUBLE}
+            rank = {b: bond(b).GetIntProp(RANK) if bond(b).HasProp(RANK) else b for b in bonds}
+            zones.append(_Zone(atoms, nodes, kind, bonds, {a: adj[a] for a in atoms}, tokens, double, rank))
         return zones
 
     def _build(self, mol, types, zones, combo):
         rw = Chem.RWMol(mol)
-        isotopes = {a.GetIdx(): [int(i) for i in a.GetProp("_iso").split()] for a in mol.GetAtoms()
+        isotopes = {a.GetIdx(): [int(i) for i in a.GetProp("_iso").split()] for a in atoms_of(mol)
                     if a.HasProp("_iso")}
         charged = sorted(a for zone in zones for a in zone.nodes if zone.kind[a])
         for zone, (nodes, bonds) in zip(zones, combo):
@@ -365,7 +436,7 @@ class TautomerEnumerator:
                     n.GetFormalCharge() > 0 for n in atom.GetNeighbors()):
                 atom.SetFormalCharge(1)
         out = rw.GetMol()
-        for bond in out.GetBonds():
+        for bond in bonds_of(out):
             bond.SetIntProp(KEKULE, int(bond.GetBondTypeAsDouble()))
         sanitize(out)
         if out.GetNumConformers() and not out.GetConformer().Is3D():
@@ -373,7 +444,7 @@ class TautomerEnumerator:
         else:
             if not out.GetNumConformers():
                 # Without coordinates E/Z cannot be recomputed, so every tautomer loses it
-                for bond in out.GetBonds():
+                for bond in bonds_of(out):
                     bond.SetBondDir(Chem.BondDir.NONE)
                     if bond.GetBondType() == DOUBLE:
                         bond.SetStereo(Chem.BondStereo.STEREONONE)
@@ -420,14 +491,14 @@ def _stereo_from_coords(mol):
 
     Bonds drawn 'either' or wavy stay unset once double, without affecting their neighbours.
     """
-    for bond in mol.GetBonds():
+    for bond in bonds_of(mol):
         bond.SetBondDir(Chem.BondDir.NONE)
         bond.ClearProp("_UnknownStereo")
         if bond.GetBondType() == DOUBLE:
             bond.SetStereo(Chem.BondStereo.STEREONONE)
     Chem.DetectBondStereochemistry(mol)
     Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
-    for bond in mol.GetBonds():
+    for bond in bonds_of(mol):
         if bond.GetBondType() != DOUBLE:
             continue
         if bond.HasProp("_MolFileBondStereo") and bond.GetIntProp("_MolFileBondStereo") in (3, 4):
@@ -493,7 +564,7 @@ def _charge_type(atom):
 def _charge_nodes(mol, types):
     """Tautomeric N+ and the R-N(R)R next to an sp2 atom."""
     nodes = {}
-    for atom in mol.GetAtoms():
+    for atom in atoms_of(mol):
         kind = _charge_type(atom)
         if kind == CHARGE_DONOR and types[atom.GetIdx()] != OTHER or kind == CHARGE_ACCEPTOR and any(
                 types[n.GetIdx()] in (ACCEPTOR, HYBRID) for n in atom.GetNeighbors()):
@@ -516,7 +587,7 @@ def _charges_balanced(mol, types):
     live = {i for i, t in types.items() if t != OTHER} | set(nodes)
     graph = nx.Graph()
     graph.add_nodes_from(live)
-    graph.add_edges_from((b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()
+    graph.add_edges_from((b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in bonds_of(mol)
                          if b.GetBeginAtomIdx() in live and b.GetEndAtomIdx() in live)
     for atoms in nx.connected_components(graph):
         kinds = [nodes.get(a) for a in atoms]
@@ -529,9 +600,9 @@ def _charges_balanced(mol, types):
 
 def _remove_hs(mol):
     conf = mol.GetConformer() if mol.GetNumConformers() else None
-    for bond in mol.GetBonds():
+    for bond in bonds_of(mol):
         bond.SetIntProp(BOND_NO, bond.GetIdx())
-    for atom in mol.GetAtoms():
+    for atom in atoms_of(mol):
         hs = [b for b in atom.GetBonds() if b.GetOtherAtom(atom).GetAtomicNum() == 1]
         atom.SetIntProp(H_ATOMS, len(hs))
         if hs and conf is not None:
@@ -550,43 +621,49 @@ def _set_kekule(mol, own):
 
 def _perceive(mol):
     """Sanitize and Kekulize, marking ring atoms aromatic."""
-    orders = None if any(b.GetIsAromatic() for b in mol.GetBonds()) else [b.GetBondType() for b in mol.GetBonds()]
+    orders = None if any(b.GetIsAromatic() for b in bonds_of(mol)) else [b.GetBondType() for b in bonds_of(mol)]
     own = kekulize(mol) if orders is None else None
     if own and own[2]:
         if not mol.GetNumConformers():
             # The SMILES reader rejects the record
             mol.SetBoolProp(UNKEKULIZABLE, True)
-            for atom in mol.GetAtoms():
+            for atom in atoms_of(mol):
                 atom.SetBoolProp("aromatic", False)
-            return mol
+            return mol, None
         # The SD reader leaves such ring systems single
         for idx in own[2]:
             bond = mol.GetBondWithIdx(idx)
             bond.SetBondType(SINGLE)
             bond.SetIsAromatic(False)
-        for atom in mol.GetAtoms():
+        for atom in atoms_of(mol):
             if atom.GetIsAromatic() and not any(b.GetIsAromatic() for b in atom.GetBonds()):
                 atom.SetIsAromatic(False)
         mol.UpdatePropertyCache(strict=False)
     if own:
         # Our own Kekulé form first, for rings RDKit cannot kekulize
         _set_kekule(mol, own)
-        for bond in mol.GetBonds():
+        for bond in bonds_of(mol):
             bond.SetIsAromatic(False)
-        for atom in mol.GetAtoms():
+        for atom in atoms_of(mol):
             atom.SetIsAromatic(False)
     sanitize(mol)
-    rekekulized = [b.GetIdx() for b in mol.GetBonds() if b.GetIsAromatic()]
+    rekekulized = [b.GetIdx() for b in bonds_of(mol) if b.GetIsAromatic()]
     Chem.Kekulize(mol, clearAromaticFlags=True)
     # Kekulé input keeps its own form, aromatic input gets the one from kekulize
     for idx in rekekulized if orders else ():
         mol.GetBondWithIdx(idx).SetBondType(orders[idx])
     if own:
         _set_kekule(mol, own)
-    aromatic = aromatic_atoms(mol)
-    for atom in mol.GetAtoms():
+    atoms, bonds = atoms_of(mol), bonds_of(mol)
+    if {b.GetBondType() for b in bonds} <= PLAIN_BONDS and all(a.GetAtomicNum() > 1 for a in atoms):
+        t = topology(mol)
+        aromatic = fast_aromatic_atoms(t, np.array([int(b.GetBondTypeAsDouble()) for b in bonds], np.int64),
+                                       np.array([a.GetTotalNumHs() for a in atoms], np.int64))
+    else:
+        t, aromatic = None, aromatic_atoms(mol)
+    for atom in atoms:
         atom.SetBoolProp("aromatic", atom.GetIdx() in aromatic)
-    return mol
+    return mol, t
 
 
 def _freeze(mol, types):
@@ -594,13 +671,33 @@ def _freeze(mol, types):
     changed = True
     while changed:
         changed = False
-        for bond in mol.GetBonds():
+        for bond in bonds_of(mol):
             if bond.GetBondType() != DOUBLE:
                 continue
             a, b = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
             if (types[a] == OTHER) != (types[b] == OTHER):
                 types[a] = types[b] = OTHER
                 changed = True
+
+
+def _search(zone, types, max_to_try=0):
+    """(site states, bond orders) of each tautomer of the zone, in tautomer index order."""
+    return _Solutions(*search(zone_arrays(zone, types, max_to_try)))
+
+
+class _Solutions(Sequence):
+    """Tautomers of a zone as (site states, bond orders) tuples, read from the search arrays when first needed."""
+
+    def __init__(self, keys, bonds):
+        self.keys, self.bonds, self._tuples = keys, bonds, None
+
+    def __len__(self):
+        return len(self.keys)
+
+    def __getitem__(self, i):
+        if self._tuples is None:
+            self._tuples = [(tuple(k), tuple(b)) for k, b in zip(self.keys.tolist(), self.bonds.tolist())]
+        return self._tuples[i]
 
 
 def _estimate(zone):
@@ -612,7 +709,7 @@ def _rank_bonds(mol):
     """Bond order as in the SD file, or from SMILES with ring closures at their closing digit."""
     mol = Chem.Mol(mol)
     tree = mol.GetNumAtoms() - len(Chem.GetMolFrags(mol))
-    for bond in mol.GetBonds():
+    for bond in bonds_of(mol):
         if mol.GetNumConformers():
             rank = bond.GetIdx()
         else:
@@ -688,162 +785,3 @@ def _atom_type(atom):
 
 def _all_oxygens(atom):
     return all(n.GetAtomicNum() == 8 for n in atom.GetNeighbors())
-
-
-class _Fragment:
-    """Depth-first search over the donor and acceptor sites of one zone."""
-
-    def __init__(self, zone, types, max_to_try=0):
-        self.zone = zone
-        self.max_to_try, self.tries = max_to_try, 0
-        self.sites = list(zone.nodes)
-        self.bonds = {a: sorted(zone.adj[a], key=lambda bn: zone.rank[bn[0]]) for a in zone.atoms}
-        # Charge donors count as donors and charge acceptors as acceptors
-        donors = sum(types[a] in (DONOR, CHARGE_DONOR) for a in self.sites)
-        self.quota = (donors, len(self.sites) - donors)
-        self.charged = [a for a in self.sites if zone.kind[a]]
-        self.charge_donors = sum(types[a] == CHARGE_DONOR for a in self.sites)
-        self.single = {b for b, (u, v) in zone.bonds.items() if zone.kind.get(u) and zone.kind.get(v)}
-        self.found, self.seen = [], set()
-
-    def run(self):
-        # state: site -> "D"/"A", sp2 atom -> True once done; bond -> 0 (open), 1 or 2; donors, acceptors
-        self._descend(0, ({}, {b: 0 for b in self.zone.bonds}, [0, 0]))
-        return self.found
-
-    def _descend(self, depth, state):
-        if depth == len(self.sites):
-            return self._leaf(state)
-        site = self.sites[depth]
-        for k in range(-1, len(self.bonds[site])):
-            if self._stopped():
-                return
-            child = _copy(state)
-            ok = self._donor(child, site) if k < 0 else self._acceptor(child, site, k)
-            if ok and self._spread(child, site):
-                self._descend(depth + 1, child)
-
-    def _leaf(self, state):
-        self.tries += 1
-        key = tuple(PROTONATED if state[0][s] == "D" else DEPROTONATED for s in self.sites)
-        # The pattern counts as seen even if its bonds then fail
-        if key in self.seen:
-            return
-        self.seen.add(key)
-        state = self._kekule(state)
-        if state is None:
-            return
-        bonds = {b: o or (2 if b in self.zone.double else 1) for b, o in state[1].items()}
-        # As many charge atoms with a double bond as there are charge donors
-        if self.charged and sum(any(bonds[b] == 2 for b, _ in self.bonds[a]) for a in self.charged) \
-                != self.charge_donors:
-            return
-        self.found.append((key, tuple(bonds[b] for b in self.zone.bonds)))
-
-    def _kekule(self, state):
-        """First Kekulé form for the sp2 atoms left, lowest atom first, bonds in list order."""
-        left = [a for a in sorted(self.zone.atoms) if a not in state[0]]
-        if not left:
-            return state
-        a = left[0]
-        for k, (b, n) in enumerate(self.bonds[a]):
-            child = _copy(state)
-            if self._has_double(child, n):
-                continue
-            if not self._only(child, a, k):
-                continue
-            child[0][a] = True
-            if self._spread(child, a):
-                done = self._kekule(child)
-                if done is not None:
-                    return done
-        return None
-
-    def _double(self, state, b):
-        return b not in self.single and _set(state, b, 2)
-
-    def _has_double(self, state, a):
-        return any(state[1][b] == 2 for b, _ in self.bonds[a])
-
-    def _only(self, state, a, k):
-        """Bond k of atom a double, its other bonds single."""
-        for j, (b, _) in enumerate(self.bonds[a]):
-            if not (self._double(state, b) if j == k else _set(state, b, 1)):
-                return False
-        return True
-
-    def _donor(self, state, a):
-        if state[0].get(a) == "D":
-            return True
-        if a in state[0] or state[2][0] == self.quota[0]:
-            return False
-        if not all(_set(state, b, 1) for b, _ in self.bonds[a]):
-            return False
-        state[0][a] = "D"
-        state[2][0] += 1
-        return True
-
-    def _acceptor(self, state, a, k):
-        if state[0].get(a) == "A":
-            return k >= 0 and state[1][self.bonds[a][k][0]] == 2
-        if a in state[0] or state[2][1] == self.quota[1]:
-            return False
-        if k >= 0:
-            for j, (b, n) in enumerate(self.bonds[a]):
-                if j == k:
-                    if any(state[1][c] == 2 for c, _ in self.bonds[n] if c != b) or not self._double(state, b):
-                        return False
-                elif not _set(state, b, 1):
-                    return False
-        state[0][a] = "A"
-        state[2][1] += 1
-        return True
-
-    def _stopped(self):
-        return 0 < self.max_to_try <= self.tries
-
-    def _spread(self, state, a):
-        return not self._stopped() and all(n in state[0] or self._assign(state, n) for _, n in self.bonds[a])
-
-    def _assign(self, state, x):
-        if self._stopped():
-            return False
-        bonds = self.bonds[x]
-        double = sum(state[1][b] == 2 for b, _ in bonds)
-        open_ = [(b, n) for b, n in bonds if state[1][b] == 0]
-        if x not in self.zone.kind:
-            if not bonds:
-                return False
-            if len(open_) == 1 and not double:
-                b, n = open_[0]
-                if self._has_double(state, n) or not self._double(state, b):
-                    return False
-            elif open_ and double == 1 or len(open_) == 1:
-                if not all(_set(state, b, 1) for b, _ in open_):
-                    return False
-            elif not open_:
-                return double == 1 and state[0].setdefault(x, True)
-            else:
-                return True
-            state[0][x] = True
-            return self._spread(state, x)
-        if not open_ and not double:
-            return self._donor(state, x) and self._spread(state, x)
-        if not open_ and double == 1:
-            return self._acceptor(state, x, -1) and self._spread(state, x)
-        if len(open_) == 1 and double == 1:
-            return _set(state, open_[0][0], 1) and self._acceptor(state, x, -1) and self._spread(state, x)
-        return True
-
-
-def _copy(state):
-    return dict(state[0]), dict(state[1]), list(state[2])
-
-
-def _set(state, b, order):
-    if state[1][b] == order:
-        return True
-    if state[1][b]:
-        return False
-    state[1][b] = order
-    return True

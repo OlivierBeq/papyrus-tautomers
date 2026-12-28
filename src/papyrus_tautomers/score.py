@@ -2,7 +2,7 @@
 
 from rdkit import Chem
 
-from .aromaticity import aromatic_bonds, kekule, smallest_rings
+from .aromaticity import aromatic_bonds, atoms_of, bonds_of, kekule, smallest_rings
 
 SINGLE, DOUBLE = Chem.BondType.SINGLE, Chem.BondType.DOUBLE
 # In summation order
@@ -28,7 +28,7 @@ def features(mol):
         b = mol.GetBondWithIdx(i)
         arom |= {b.GetBeginAtomIdx(), b.GetEndAtomIdx()}
     sizes = smallest_rings(mol)
-    for atom in mol.GetAtoms():
+    for atom in atoms_of(mol):
         i, z = atom.GetIdx(), atom.GetAtomicNum()
         types = [b.GetBondType() for b in atom.GetBonds()]
         if i in arom and SINGLE in types:
@@ -59,7 +59,7 @@ def features(mol):
                 f["thioamide"] += 1
         if z == 6 and i not in arom and _diene(atom, arom):
             f["diene"] += 1
-    f["exocyclic"] = sum(1 for b in mol.GetBonds() if b.GetBondType() == DOUBLE
+    f["exocyclic"] = sum(1 for b in bonds_of(mol) if b.GetBondType() == DOUBLE
                          and b.GetBeginAtom().IsInRing() != b.GetEndAtom().IsInRing())
     return f
 

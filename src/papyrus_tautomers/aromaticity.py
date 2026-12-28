@@ -16,16 +16,26 @@ GROUPS = {1: 1, 3: 1, 11: 1, 19: 1, 37: 1, 55: 1, 4: 2, 12: 2, 20: 2, 38: 2, 56:
           9: 17, 17: 17, 35: 17, 53: 17, 85: 17}
 
 
+def atoms_of(mol):
+    """Atoms of a molecule, without the per-item checks of atoms_of(mol)."""
+    return list(map(mol.GetAtomWithIdx, range(mol.GetNumAtoms())))
+
+
+def bonds_of(mol):
+    """Bonds of a molecule, without the per-item checks of bonds_of(mol)."""
+    return list(map(mol.GetBondWithIdx, range(mol.GetNumBonds())))
+
+
 def kekule(mol):
     """Copy in its own Kekulé form if it has one stored, else RDKit's."""
     mol = Chem.Mol(mol)
-    if any(b.GetIsAromatic() for b in mol.GetBonds()):
-        if all(b.HasProp(KEKULE) for b in mol.GetBonds() if b.GetIsAromatic()):
-            for b in mol.GetBonds():
+    if any(b.GetIsAromatic() for b in bonds_of(mol)):
+        if all(b.HasProp(KEKULE) for b in bonds_of(mol) if b.GetIsAromatic()):
+            for b in bonds_of(mol):
                 if b.GetIsAromatic():
                     b.SetBondType(ORDERS[b.GetIntProp(KEKULE)])
                     b.SetIsAromatic(False)
-            for a in mol.GetAtoms():
+            for a in atoms_of(mol):
                 a.SetIsAromatic(False)
         else:
             Chem.Kekulize(mol, clearAromaticFlags=True)
@@ -39,7 +49,7 @@ def kekulize(mol):
     """
     # The SMILES reader also takes a single bond between aromatic atoms as aromatic
     smiles = not mol.GetNumConformers()
-    arom = [b.GetIdx() for b in mol.GetBonds() if b.GetIsAromatic() or smiles and b.GetBondType() == SINGLE
+    arom = [b.GetIdx() for b in bonds_of(mol) if b.GetIsAromatic() or smiles and b.GetBondType() == SINGLE
             and b.GetBeginAtom().GetIsAromatic() and b.GetEndAtom().GetIsAromatic()]
     if not arom:
         return {}, set(), []
@@ -251,11 +261,18 @@ def _rank(bond):
     return bond.GetIntProp(RANK) if bond.HasProp(RANK) else bond.GetIdx()
 
 
-def ring_bonds(mol):
-    """Ring set for aromaticity, as bond index lists in bond order."""
-    order = [b.GetIdx() for b in sorted(mol.GetBonds(), key=_rank)]
-    ends = tuple((mol.GetBondWithIdx(b).GetBeginAtomIdx(), mol.GetBondWithIdx(b).GetEndAtomIdx()) for b in order)
-    rings = _ring_set(mol.GetNumAtoms(), ends)
+def ring_bonds(mol, ranks=None, ends=None):
+    """Ring set for aromaticity, as bond index lists in bond order.
+
+    Bond ranks and (begin, end) atoms can be given when already known.
+    """
+    bonds = bonds_of(mol) if ranks is None or ends is None else ()
+    if ranks is None:
+        ranks = [_rank(b) for b in bonds]
+    if ends is None:
+        ends = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in bonds]
+    order = sorted(range(len(ranks)), key=ranks.__getitem__)
+    rings = _ring_set(mol.GetNumAtoms(), tuple(ends[b] for b in order))
     return [[order[i] for i in sorted(r)] for r in rings]
 
 

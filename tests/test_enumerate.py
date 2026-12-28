@@ -309,6 +309,40 @@ def test_unsanitizable():
     assert TautomerEnumerator().enumerate(mol).count == 2
 
 
+def _same(smiles):
+    back = Chem.MolFromSmiles(smiles)
+    return Chem.MolToSmiles(back) if back is not None else smiles
+
+
+@pytest.mark.parametrize("smiles", [
+    "Nc1nc2[nH]cnc2c(=O)[nH]1",
+    "C[C@H](N)C(=O)NC1=NC=CC(=O)N1",
+    "N[C@@H](CC1=CN=CN1)C(O)=O",
+    "OC1=CC=CC=N1.CC(=O)CC(C)=O",
+    "O=C1NC(=O)C2=C1C1=C(N2)C=CC2=C1NC(=O)N2",
+    "CC(NC1CC(C)(C)[N](=O)C(C)(C)C1)=O",
+    "[2H]OC1=CC=CC=N1",
+    "CC1=CC(=O)N=C(N)N1.[Na+].[Cl-]",
+])
+def test_smiles_and_scores_match_molecules(smiles):
+    mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    mols = list(TautomerEnumerator().enumerate(Chem.Mol(mol)))
+    fast = list(TautomerEnumerator(smiles=True, scores=True).enumerate(Chem.Mol(mol)))
+    assert [_same(s) for s, _ in fast] == [Chem.MolToSmiles(m) for m in mols]
+    assert [v for _, v in fast] == [score(m) for m in mols]
+    assert list(TautomerEnumerator(smiles=True).enumerate(Chem.Mol(mol))) == [s for s, _ in fast]
+    assert [Chem.MolToSmiles(m) for m, _ in TautomerEnumerator(scores=True).enumerate(Chem.Mol(mol))] == \
+        [Chem.MolToSmiles(m) for m in mols]
+
+
+def test_smiles_from_sd_input():
+    mol = Chem.MolFromSmiles("CC(=O)NN=CC1=CC=CC=N1")
+    rdDepictor.Compute2DCoords(mol)
+    sd = Chem.MolFromMolBlock(Chem.MolToMolBlock(mol), sanitize=False, removeHs=False)
+    mols = [Chem.MolToSmiles(m) for m in TautomerEnumerator().enumerate(Chem.Mol(sd))]
+    assert list(TautomerEnumerator(smiles=True).enumerate(Chem.Mol(sd))) == mols
+
+
 def test_unknown_option():
     with pytest.raises(ValueError):
         TautomerEnumerator(amides="Some")

@@ -15,6 +15,8 @@ Other options: `carbon_donor`, `sp2_acceptors`, `amides` (`"All"`, `"Diamides"`,
 Pass molecules parsed with `sanitize=False` so that tautomers keep the Kekulé form of the input where they can.
 Tautomers come in a fixed index order, which follows the input atom and bond order, so pass molecules straight from the SMILES or SD parser; molecules read from SD files also get E/Z from their 2D coordinates.
 
+Tautomers are RDKit molecules by default. With `smiles=True` they come as Kekulé SMILES in TautomerIndex order (not RDKit-canonical), written straight from the search by compiled kernels without building molecules, and `scores=True` yields `(tautomer, score)` pairs; together they are several hundred times faster on molecules with many tautomers.
+
 `papyrus_tautomers.score.score(mol)` scores a tautomer, and `result.canonical()` gives the top scoring tautomer (`fragment=True` for the fragment-based one).
 Ties are broken by the smallest canonical SMILES from `papyrus_tautomers.canon`, a Daylight-style canonical SMILES.
 

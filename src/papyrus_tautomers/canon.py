@@ -4,7 +4,7 @@ import sys
 
 from rdkit import Chem
 
-from .aromaticity import aromatic_bonds, kekule
+from .aromaticity import aromatic_bonds, atoms_of, bonds_of, kekule
 
 BOND = {Chem.BondType.SINGLE: "", Chem.BondType.DOUBLE: "=", Chem.BondType.TRIPLE: "#", Chem.BondType.AROMATIC: ""}
 ORGANIC = {5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I"}
@@ -23,11 +23,11 @@ def _ring_aromatic(mol):
     """Kekulé form with only the aromatic rings marked aromatic."""
     mol = kekule(mol)
     bonds = aromatic_bonds(mol)
-    for b in mol.GetBonds():
+    for b in bonds_of(mol):
         if b.GetIdx() in bonds:
             b.SetIsAromatic(True)
             b.SetBondType(Chem.BondType.AROMATIC)
-    for a in mol.GetAtoms():
+    for a in atoms_of(mol):
         a.SetIsAromatic(any(b.GetIsAromatic() for b in a.GetBonds()))
     return mol
 
