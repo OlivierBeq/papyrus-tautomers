@@ -1,19 +1,48 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "papyrus-tautomers"
-version = "0.1.0"
-description = "Tautomer enumeration after Sayle & Delany, with RDKit"
-requires-python = ">=3.10"
-dependencies = ["rdkit", "pandas", "networkx", "numba"]
+dynamic = ["version"]
+description = "Fast Sayle-Delany tautomer enumeration and canonicalization with RDKit"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Olivier J. M. Béquignon" }]
+maintainers = [{ name = "Olivier J. M. Béquignon" }]
+requires-python = ">=3.11"
+dependencies = ["numpy", "numba>=0.61", "networkx", "rdkit>=2024.9"]
+keywords = ["tautomers", "cheminformatics", "RDKit", "standardization"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 
 [project.optional-dependencies]
-test = ["pytest"]
+compare = ["pandas"]
+testing = ["pytest", "pandas"]
+
+[project.urls]
+Homepage = "https://github.com/OlivierBeq/papyrus-tautomers"
+Repository = "https://github.com/OlivierBeq/papyrus-tautomers"
+Issues = "https://github.com/OlivierBeq/papyrus-tautomers/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "papyrus_tautomers.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
