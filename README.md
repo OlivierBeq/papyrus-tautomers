@@ -1,5 +1,7 @@
 <div align="center">
 
+  <img src="https://raw.githubusercontent.com/OlivierBeq/papyrus-tautomers/main/figures/Papyrus-tautomers-logo.png" alt="papyrus-tautomers logo" width="300">
+
   # 🔀 papyrus-tautomers
 
   [![PyPI version](https://img.shields.io/pypi/v/papyrus-tautomers.svg)](https://pypi.org/project/papyrus-tautomers/)
